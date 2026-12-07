@@ -1,6 +1,6 @@
 //go:build windows
 
-package storage
+package engine
 
 // syncDir is a no-op on Windows: a directory handle cannot be flushed
 // there, and the OS does not require it.
