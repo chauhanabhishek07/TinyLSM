@@ -19,21 +19,20 @@ type Row []Cell
 type columnFilter func(colIndex int) bool
 
 // EncodeKey returns the KV key for this row: the table prefix followed by
-// the primary key columns, in schema column order.
+// the primary key columns, in schema column order. Only the primary key
+// cells need to be filled in, so Select and Delete can use it too.
 func (row Row) EncodeKey(schema *Schema) []byte {
 	row.mustHaveOneCellPerColumn(schema)
-	row.mustMatchColumnTypes(schema)
 
-	return row.encodeColumns(schema.keyPrefix(), schema.isPrimaryKeyColumn)
+	return row.encodeColumns(schema.keyPrefix(), schema, schema.isPrimaryKeyColumn)
 }
 
 // EncodeVal returns the KV value for this row: every column that is not
 // part of the primary key, in schema column order.
 func (row Row) EncodeVal(schema *Schema) []byte {
 	row.mustHaveOneCellPerColumn(schema)
-	row.mustMatchColumnTypes(schema)
 
-	return row.encodeColumns(nil, schema.isValueColumn)
+	return row.encodeColumns(nil, schema, schema.isValueColumn)
 }
 
 // DecodeKey fills in the primary key cells of the row from a KV key.
@@ -54,12 +53,21 @@ func (row Row) DecodeVal(schema *Schema, val []byte) error {
 	return row.decodeColumns(schema, val, schema.isValueColumn)
 }
 
-// encodeColumns appends the cells selected by include to dst, in column order.
-func (row Row) encodeColumns(dst []byte, include columnFilter) []byte {
+// encodeColumns appends the cells selected by include to dst, in column
+// order. Only the selected cells are type-checked, because the others may
+// be empty placeholders.
+func (row Row) encodeColumns(dst []byte, schema *Schema, include columnFilter) []byte {
 	for colIndex := range row {
-		if include(colIndex) {
-			dst = row[colIndex].Encode(dst)
+		if !include(colIndex) {
+			continue
 		}
+
+		column := schema.Cols[colIndex]
+		ensure(row[colIndex].Type == column.Type,
+			"cell %d has type %d but column %q has type %d",
+			colIndex, row[colIndex].Type, column.Name, column.Type)
+
+		dst = row[colIndex].Encode(dst)
 	}
 	return dst
 }
@@ -89,12 +97,4 @@ func (row Row) decodeColumns(schema *Schema, data []byte, include columnFilter) 
 func (row Row) mustHaveOneCellPerColumn(schema *Schema) {
 	ensure(len(row) == len(schema.Cols),
 		"row has %d cells but table %q has %d columns", len(row), schema.Table, len(schema.Cols))
-}
-
-func (row Row) mustMatchColumnTypes(schema *Schema) {
-	for colIndex, cell := range row {
-		column := schema.Cols[colIndex]
-		ensure(cell.Type == column.Type,
-			"cell %d has type %d but column %q has type %d", colIndex, cell.Type, column.Name, column.Type)
-	}
 }
