@@ -5,9 +5,15 @@ package engine
 // value. Every operation identifies a row by its primary key.
 type DB struct {
 	KV KV
+	// tables caches the schema of each table by name, so SQL statements
+	// do not decode the stored schema every time. See GetSchema.
+	tables map[string]Schema
 }
 
-func (db *DB) Open() error  { return db.KV.Open() }
+func (db *DB) Open() error {
+	db.tables = map[string]Schema{}
+	return db.KV.Open()
+}
 func (db *DB) Close() error { return db.KV.Close() }
 
 // Select finds the row whose primary key matches the key cells of row,
