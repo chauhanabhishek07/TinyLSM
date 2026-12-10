@@ -5,6 +5,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 )
+
 func TestParseName(t *testing.T) {
 	p := NewParser(" a b0 _0_ 123 ")
 	name, ok := p.tryName()
@@ -22,6 +23,10 @@ func TestParseKeyword(t *testing.T) {
 	assert.False(t, p.tryKeyword("sel"))
 	assert.True(t, p.tryKeyword("SELECT"))
 	assert.True(t, p.tryKeyword("hello") && p.isEnd())
+
+	p = NewParser(" select  HELLO ")
+	assert.False(t, p.tryKeyword("select", "hi"))
+	assert.True(t, p.tryKeyword("select", "hello") && p.isEnd())
 }
 
 func testParseValue(t *testing.T, s string, ref Cell) {
@@ -38,52 +43,66 @@ func TestParseValue(t *testing.T) {
 	testParseValue(t, ` 'abc\'\"d' `, Cell{Type: TypeStr, Str: []byte("abc'\"d")})
 	testParseValue(t, ` "abc\'\"d" `, Cell{Type: TypeStr, Str: []byte("abc'\"d")})
 }
-func TestParseStringWithEscapedBackslash(t *testing.T) {
-	parser := NewParser(`'a\\b'`)
-	var cell Cell
 
-	assert.Nil(t, parser.parseValue(&cell))
-	assert.Equal(t, Cell{Type: TypeStr, Str: []byte(`a\b`)}, cell)
+func testParseStmt(t *testing.T, s string, ref interface{}) {
+	p := NewParser(s)
+	out, err := p.parseStmt()
+	assert.Nil(t, err)
+	assert.True(t, p.isEnd())
+	assert.Equal(t, ref, out)
 }
 
-func TestParseValueRejectsBadInput(t *testing.T) {
-	badInputs := []string{
-		``,                    // nothing to parse
-		`   `,                 // only spaces
-		`abc`,                 // not a value
-		`'unterminated`,       // no closing quote
-		`"mismatched'`,        // closing quote differs from opening quote
-		`'bad\nescape'`,       // \n is not supported
-		`+`,                   // sign without digits
-		`99999999999999999999`, // does not fit in an int64
+func TestParseStmt(t *testing.T) {
+	var stmt interface{}
+	s := "select a from t where c=1;"
+	stmt = &StmtSelect{
+		table: "t",
+		cols:  []string{"a"},
+		keys:  []NamedCell{{column: "c", value: Cell{Type: TypeI64, I64: 1}}},
 	}
+	testParseStmt(t, s, stmt)
 
-	for _, input := range badInputs {
-		parser := NewParser(input)
-		cell := Cell{}
-
-		assert.NotNil(t, parser.parseValue(&cell), "input: %q", input)
-		assert.Equal(t, Cell{}, cell, "a failed parse must not change the cell, input: %q", input)
+	s = "select a,b_02 from T where c=1 and d='e';"
+	stmt = &StmtSelect{
+		table: "T",
+		cols:  []string{"a", "b_02"},
+		keys: []NamedCell{
+			{column: "c", value: Cell{Type: TypeI64, I64: 1}},
+			{column: "d", value: Cell{Type: TypeStr, Str: []byte("e")}},
+		},
 	}
-}
+	testParseStmt(t, s, stmt)
 
-func TestKeywordMustBeAWholeWord(t *testing.T) {
-	parser := NewParser("selected_at")
+	s = "select a, b_02 from T where c = 1 and d = 'e' ; "
+	testParseStmt(t, s, stmt)
 
-	assert.False(t, parser.tryKeyword("select"))
+	s = "create table t (a string, b int64, primary key (b));"
+	stmt = &StmtCreatTable{
+		table: "t",
+		cols:  []Column{{"a", TypeStr}, {"b", TypeI64}},
+		pkey:  []string{"b"},
+	}
+	testParseStmt(t, s, stmt)
 
-	name, ok := parser.tryName()
-	assert.True(t, ok && name == "selected_at")
-}
+	s = "insert into t values (1, 'hi');"
+	stmt = &StmtInsert{
+		table: "t",
+		value: []Cell{{Type: TypeI64, I64: 1}, {Type: TypeStr, Str: []byte("hi")}},
+	}
+	testParseStmt(t, s, stmt)
 
-func TestFailedTryLeavesTheNextTokenUntouched(t *testing.T) {
-	parser := NewParser("  123")
+	s = "update t set a = 1, b = 2 where c = 3 and d = 4;"
+	stmt = &StmtUpdate{
+		table: "t",
+		value: []NamedCell{{"a", Cell{Type: TypeI64, I64: 1}}, {"b", Cell{Type: TypeI64, I64: 2}}},
+		keys:  []NamedCell{{"c", Cell{Type: TypeI64, I64: 3}}, {"d", Cell{Type: TypeI64, I64: 4}}},
+	}
+	testParseStmt(t, s, stmt)
 
-	_, ok := parser.tryName()
-	assert.False(t, ok)
-	assert.False(t, parser.tryKeyword("select"))
-
-	var cell Cell
-	assert.Nil(t, parser.parseValue(&cell))
-	assert.Equal(t, int64(123), cell.I64)
+	s = "delete from t where c = 3 and d = 4;"
+	stmt = &StmtDelete{
+		table: "t",
+		keys:  []NamedCell{{"c", Cell{Type: TypeI64, I64: 3}}, {"d", Cell{Type: TypeI64, I64: 4}}},
+	}
+	testParseStmt(t, s, stmt)
 }

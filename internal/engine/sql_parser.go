@@ -71,26 +71,51 @@ func (p *Parser) isEnd() bool {
 
 // ---- names and keywords ----
 
-// tryKeyword consumes keyword if it comes next, ignoring case. It must be
-// a whole word: "sel" does not match the start of "select". On failure
-// nothing is consumed (leading spaces may be skipped).
-func (p *Parser) tryKeyword(keyword string) bool {
+// tryKeyword consumes the given keywords one after another, ignoring
+// case, for example tryKeyword("CREATE", "TABLE"). It is all-or-nothing:
+// if any keyword is missing, nothing is consumed.
+func (p *Parser) tryKeyword(keywords ...string) bool {
+	startPos := p.pos
+	for _, keyword := range keywords {
+		if !p.tryWord(keyword) {
+			p.pos = startPos
+			return false
+		}
+	}
+	return true
+}
+
+// tryWord consumes one keyword if it comes next. It must be a whole
+// word: "sel" does not match the start of "select".
+func (p *Parser) tryWord(word string) bool {
 	p.skipSpaces()
 
-	keywordEnd := p.pos + len(keyword)
-	if keywordEnd > len(p.input) {
+	wordEnd := p.pos + len(word)
+	if wordEnd > len(p.input) {
 		return false
 	}
-	if !strings.EqualFold(p.input[p.pos:keywordEnd], keyword) {
+	if !strings.EqualFold(p.input[p.pos:wordEnd], word) {
 		return false
 	}
 
-	isStartOfLongerWord := keywordEnd < len(p.input) && !isSeparator(p.input[keywordEnd])
+	isStartOfLongerWord := wordEnd < len(p.input) && !isSeparator(p.input[wordEnd])
 	if isStartOfLongerWord {
 		return false
 	}
 
-	p.pos = keywordEnd
+	p.pos = wordEnd
+	return true
+}
+
+// tryPunctuation consumes a symbol such as "," or ";" if it comes next.
+// Unlike keywords, symbols need no whole-word check.
+func (p *Parser) tryPunctuation(symbol string) bool {
+	p.skipSpaces()
+
+	if !strings.HasPrefix(p.input[p.pos:], symbol) {
+		return false
+	}
+	p.pos += len(symbol)
 	return true
 }
 
