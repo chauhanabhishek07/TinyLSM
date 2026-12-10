@@ -30,13 +30,14 @@ const (
 
 var errNotEnoughData = errors.New("not enough data to decode cell")
 
-// Encode appends the binary form of the cell to dst and returns the
-// extended slice. Passing the same slice for every cell of a row builds
-// the whole row in one buffer.
+// EncodeVal appends the cell in the compact "value" format, used for the
+// non-key columns of a row:
 //
 //	int64:  8 bytes, little-endian
 //	string: 4-byte little-endian length, followed by the bytes
-func (cell *Cell) Encode(dst []byte) []byte {
+//
+// This format does not preserve sort order. Keys use EncodeKey instead.
+func (cell *Cell) EncodeVal(dst []byte) []byte {
 	switch cell.Type {
 	case TypeI64:
 		return binary.LittleEndian.AppendUint64(dst, uint64(cell.I64))
@@ -50,10 +51,9 @@ func (cell *Cell) Encode(dst []byte) []byte {
 	}
 }
 
-// Decode reads one cell from the front of data and returns the bytes
-// that remain. The caller must set cell.Type first, because the type is
-// not stored in the encoded bytes (the schema knows it).
-func (cell *Cell) Decode(data []byte) (rest []byte, err error) {
+// DecodeVal reads one cell in the value format from the front of data and
+// returns the bytes that remain. The caller must set cell.Type first.
+func (cell *Cell) DecodeVal(data []byte) (rest []byte, err error) {
 	switch cell.Type {
 	case TypeI64:
 		if len(data) < int64ByteSize {
