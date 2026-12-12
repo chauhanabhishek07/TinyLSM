@@ -5,23 +5,6 @@ import (
 	"fmt"
 )
 
-// ExprOp is a comparison operator
-type ExprOp uint8
-
-const (
-	OP_LE ExprOp = 12 // <=
-	OP_GE ExprOp = 13 // >=
-	OP_LT ExprOp = 14 // <
-	OP_GT ExprOp = 15 // >
-)
-
-func (op ExprOp) isComparison() bool {
-	switch op {
-	case OP_LE, OP_GE, OP_LT, OP_GT:
-		return true
-	}
-	return false
-}
 
 // RangeReq describes a range over the primary key. Start and Stop can be
 // full primary keys or just a prefix of one, and need not be the same length.
@@ -68,7 +51,7 @@ func padsWithPlusInfinity(op ExprOp) bool {
 }
 
 func validateRangeReq(schema *Schema, req *RangeReq) error {
-	if !req.StartCmp.isComparison() || !req.StopCmp.isComparison() {
+	if !req.StartCmp.isOrderingComparison() || !req.StopCmp.isOrderingComparison() {
 		return errors.New("range uses an unknown comparison operator")
 	}
 	if isDescending(req.StartCmp) == isDescending(req.StopCmp) {
