@@ -12,11 +12,15 @@ const (
 	OP_MUL ExprOp = 3  // *
 	OP_DIV ExprOp = 4  // /
 	OP_EQ  ExprOp = 5  // =
+	OP_NE  ExprOp = 6  // <> or !=
 	OP_AND ExprOp = 10 // and
+	OP_OR  ExprOp = 11 // or
 	OP_LE  ExprOp = 12 // <=
 	OP_GE  ExprOp = 13 // >=
 	OP_LT  ExprOp = 14 // <
 	OP_GT  ExprOp = 15 // >
+	OP_NOT ExprOp = 20 // not (one operand)
+	OP_NEG ExprOp = 21 // - (one operand)
 )
 
 // String returns the operator as written in SQL, for error messages.
@@ -32,8 +36,12 @@ func (op ExprOp) String() string {
 		return "/"
 	case OP_EQ:
 		return "="
+	case OP_NE:
+		return "<>"
 	case OP_AND:
 		return "and"
+	case OP_OR:
+		return "or"
 	case OP_LE:
 		return "<="
 	case OP_GE:
@@ -42,6 +50,10 @@ func (op ExprOp) String() string {
 		return "<"
 	case OP_GT:
 		return ">"
+	case OP_NOT:
+		return "not"
+	case OP_NEG:
+		return "-"
 	default:
 		return fmt.Sprintf("operator#%d", uint8(op))
 	}
@@ -61,8 +73,15 @@ func (op ExprOp) isOrderingComparison() bool {
 //
 //	string       a column name
 //	*Cell        a constant value
+//	*ExprUnOp    an operator applied to one sub-expression
 //	*ExprBinOp   an operator applied to two sub-expressions
 type Expr = any
+
+// ExprUnOp applies an operator to one operand: "not a" or "-a".
+type ExprUnOp struct {
+	op  ExprOp
+	kid Expr
+}
 
 // ExprBinOp applies an operator to a left and a right operand, each of
 // which is itself an Expr. For example, "a + b - 3" is:

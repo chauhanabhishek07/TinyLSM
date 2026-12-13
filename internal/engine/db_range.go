@@ -5,7 +5,6 @@ import (
 	"fmt"
 )
 
-
 // RangeReq describes a range over the primary key. Start and Stop can be
 // full primary keys or just a prefix of one, and need not be the same length.
 //

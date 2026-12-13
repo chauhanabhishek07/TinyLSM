@@ -23,23 +23,40 @@ func TestEvalExprArithmetic(t *testing.T) {
 	schema := exprTestSchema()
 	row := Row{intCell(10), intCell(5), strCell("ab")}
 
-	evaluate := func(expr Expr) *Cell {
-		result, err := evalExpr(schema, row, expr)
-		require.Nil(t, err)
+	evaluate := func(text string) *Cell {
+		result, err := evalExpr(schema, row, parseExprText(t, text))
+		require.Nil(t, err, text)
 		return result
 	}
 
-	assert.Equal(t, &Cell{Type: TypeI64, I64: 12}, evaluate(parseAddExpr(t, "a + b - 3")))
-	assert.Equal(t, &Cell{Type: TypeI64, I64: 3}, evaluate(parseAddExpr(t, "a - b - 2"))) // (10-5)-2, not 10-(5-2)
+	assert.Equal(t, newI64Cell(12), evaluate("a + b - 3"))
+	assert.Equal(t, newI64Cell(3), evaluate("a - b - 2")) // (10 - 5) - 2, not 10 - (5 - 2)
+	assert.Equal(t, newI64Cell(53), evaluate("a * b + a / 3"))
+	assert.Equal(t, newI64Cell(30), evaluate("(a + b) * 2"))
+	assert.Equal(t, newI64Cell(-10), evaluate("-a"))
+	assert.Equal(t, &Cell{Type: TypeStr, Str: []byte("abcd")}, evaluate("s + 'cd'"))
+}
 
-	product := &ExprBinOp{op: OP_MUL, left: "a", right: "b"}                       // 50
-	quotient := &ExprBinOp{op: OP_DIV, left: "a", right: &Cell{Type: TypeI64, I64: 3}} // 3
-	assert.Equal(t, &Cell{Type: TypeI64, I64: 53},
-		evaluate(&ExprBinOp{op: OP_ADD, left: product, right: quotient}))
+func TestEvalExprComparisonsAndLogic(t *testing.T) {
+	schema := exprTestSchema()
+	row := Row{intCell(10), intCell(5), strCell("ab")}
 
-	// + joins strings
-	assert.Equal(t, &Cell{Type: TypeStr, Str: []byte("abcd")},
-		evaluate(&ExprBinOp{op: OP_ADD, left: "s", right: &Cell{Type: TypeStr, Str: []byte("cd")}}))
+	evaluate := func(text string) int64 {
+		result, err := evalExpr(schema, row, parseExprText(t, text))
+		require.Nil(t, err, text)
+		require.Equal(t, TypeI64, result.Type, text)
+		return result.I64
+	}
+
+	assert.Equal(t, int64(1), evaluate("a > b"))
+	assert.Equal(t, int64(0), evaluate("a < b"))
+	assert.Equal(t, int64(1), evaluate("a = 10"))
+	assert.Equal(t, int64(1), evaluate("a <> b"))
+	assert.Equal(t, int64(1), evaluate("a >= 10 and b <= 5"))
+	assert.Equal(t, int64(0), evaluate("a < b or b < 0"))
+	assert.Equal(t, int64(1), evaluate("not a < b"))
+	assert.Equal(t, int64(1), evaluate("s = 'ab'"))
+	assert.Equal(t, int64(1), evaluate("s < 'b'")) // strings compare byte by byte
 }
 
 func TestEvalExprRejectsBadExpressions(t *testing.T) {
@@ -47,12 +64,14 @@ func TestEvalExprRejectsBadExpressions(t *testing.T) {
 	row := Row{intCell(10), intCell(0), strCell("ab")}
 
 	badExprs := map[string]Expr{
-		"unknown column":    "nope",
-		"division by zero":  &ExprBinOp{op: OP_DIV, left: "a", right: "b"},
-		"mixed types":       &ExprBinOp{op: OP_ADD, left: "a", right: "s"},
-		"minus on strings":  &ExprBinOp{op: OP_SUB, left: "s", right: "s"},
-		"comparison not yet": &ExprBinOp{op: OP_EQ, left: "a", right: "b"},
-		"unknown node type": 3.5,
+		"unknown column":              "nope",
+		"division by zero":            &ExprBinOp{op: OP_DIV, left: "a", right: "b"},
+		"mixed types":                 &ExprBinOp{op: OP_ADD, left: "a", right: "s"},
+		"comparing different types":   &ExprBinOp{op: OP_EQ, left: "a", right: "s"},
+		"minus on strings":            &ExprBinOp{op: OP_SUB, left: "s", right: "s"},
+		"and on strings":              &ExprBinOp{op: OP_AND, left: "s", right: "s"},
+		"negating a string":           &ExprUnOp{op: OP_NEG, kid: "s"},
+		"unknown node type":           3.5,
 	}
 	for name, expr := range badExprs {
 		_, err := evalExpr(schema, row, expr)
