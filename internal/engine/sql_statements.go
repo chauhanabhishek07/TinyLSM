@@ -18,7 +18,7 @@ type NamedCell struct {
 // StmtSelect is: SELECT cols FROM table WHERE keys;
 type StmtSelect struct {
 	table string
-	cols  []string    // columns to return
+	cols  []Expr      // what to return: column names or expressions
 	keys  []NamedCell // WHERE conditions; they must name the primary key
 }
 
@@ -28,6 +28,13 @@ type StmtCreatTable struct {
 	cols  []Column
 	pkey  []string // names of the primary key columns
 }
+// ExprAssign is one "column = expression" item of an UPDATE's SET list.
+type ExprAssign struct {
+	column string
+	expr   Expr
+}
+
+
 
 // StmtInsert is: INSERT INTO table VALUES (value...);
 type StmtInsert struct {
@@ -38,8 +45,8 @@ type StmtInsert struct {
 // StmtUpdate is: UPDATE table SET value... WHERE keys;
 type StmtUpdate struct {
 	table string
-	keys  []NamedCell // WHERE conditions; they must name the primary key
-	value []NamedCell // SET assignments
+	keys  []NamedCell  // WHERE conditions; they must name the primary key
+	value []ExprAssign // SET assignments
 }
 
 // StmtDelete is: DELETE FROM table WHERE keys;
@@ -93,16 +100,14 @@ func (p *Parser) parseStmt() (any, error) {
 	return stmt, nil
 }
 
-// ---- the statements ----
-
 // parseSelect reads what follows SELECT:
 //
-//	<column> {, <column>} FROM <table> WHERE <conditions> ;
+//	<expression> {, <expression>} FROM <table> WHERE <conditions> ;
 func (p *Parser) parseSelect(stmt *StmtSelect) error {
 	for {
-		column, ok := p.tryName()
-		if !ok {
-			return errors.New("expected a column name")
+		column, err := p.parseExpr()
+		if err != nil {
+			return err
 		}
 		stmt.cols = append(stmt.cols, column)
 
@@ -214,9 +219,9 @@ func (p *Parser) parseUpdate(stmt *StmtUpdate) error {
 	if !p.tryKeyword("SET") {
 		return errors.New("expected SET after the table name")
 	}
-	for {
-		var assignment NamedCell
-		if err := p.parseEqual(&assignment); err != nil {
+		for {
+		var assignment ExprAssign
+		if err := p.parseAssign(&assignment); err != nil {
 			return err
 		}
 		stmt.value = append(stmt.value, assignment)
@@ -338,5 +343,25 @@ func (p *Parser) expectSemicolon() error {
 	if !p.tryPunctuation(";") {
 		return errors.New("expected ';' at the end of the statement")
 	}
+	return nil
+}
+
+// parseAssign reads "<column> = <expression>".
+func (p *Parser) parseAssign(out *ExprAssign) error {
+	column, ok := p.tryName()
+	if !ok {
+		return errors.New("expected a column name")
+	}
+	if !p.tryPunctuation("=") {
+		return fmt.Errorf("expected '=' after column %q", column)
+	}
+
+	expr, err := p.parseExpr()
+	if err != nil {
+		return err
+	}
+
+	out.column = column
+	out.expr = expr
 	return nil
 }

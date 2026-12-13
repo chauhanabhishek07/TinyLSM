@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseName(t *testing.T) {
@@ -57,7 +58,7 @@ func TestParseStmt(t *testing.T) {
 	s := "select a from t where c=1;"
 	stmt = &StmtSelect{
 		table: "t",
-		cols:  []string{"a"},
+		cols:  []interface{}{"a"},
 		keys:  []NamedCell{{column: "c", value: Cell{Type: TypeI64, I64: 1}}},
 	}
 	testParseStmt(t, s, stmt)
@@ -65,7 +66,7 @@ func TestParseStmt(t *testing.T) {
 	s = "select a,b_02 from T where c=1 and d='e';"
 	stmt = &StmtSelect{
 		table: "T",
-		cols:  []string{"a", "b_02"},
+		cols:  []interface{}{"a", "b_02"},
 		keys: []NamedCell{
 			{column: "c", value: Cell{Type: TypeI64, I64: 1}},
 			{column: "d", value: Cell{Type: TypeStr, Str: []byte("e")}},
@@ -94,7 +95,7 @@ func TestParseStmt(t *testing.T) {
 	s = "update t set a = 1, b = 2 where c = 3 and d = 4;"
 	stmt = &StmtUpdate{
 		table: "t",
-		value: []NamedCell{{"a", Cell{Type: TypeI64, I64: 1}}, {"b", Cell{Type: TypeI64, I64: 2}}},
+		value: []ExprAssign{{"a", &Cell{Type: TypeI64, I64: 1}}, {"b", &Cell{Type: TypeI64, I64: 2}}},
 		keys:  []NamedCell{{"c", Cell{Type: TypeI64, I64: 3}}, {"d", Cell{Type: TypeI64, I64: 4}}},
 	}
 	testParseStmt(t, s, stmt)
@@ -105,4 +106,68 @@ func TestParseStmt(t *testing.T) {
 		keys:  []NamedCell{{"c", Cell{Type: TypeI64, I64: 3}}, {"d", Cell{Type: TypeI64, I64: 4}}},
 	}
 	testParseStmt(t, s, stmt)
+}
+
+func testParseExpr(t *testing.T, s string, expr interface{}) {
+	p := NewParser(s)
+	out, err := p.parseExpr()
+	require.Nil(t, err)
+	assert.Equal(t, expr, out)
+	assert.True(t, p.isEnd())
+}
+
+func TestParseExpr(t *testing.T) {
+	var expr interface{}
+
+	testParseExpr(t, "a", "a")
+	testParseExpr(t, "(a)", "a")
+	testParseExpr(t, "1", &Cell{Type: TypeI64, I64: 1})
+
+	s := "a + 1"
+	expr = &ExprBinOp{op: OP_ADD, left: "a", right: &Cell{Type: TypeI64, I64: 1}}
+	testParseExpr(t, s, expr)
+
+	s = "a + 1 - b"
+	expr = &ExprBinOp{op: OP_SUB,
+		left:  &ExprBinOp{op: OP_ADD, left: "a", right: &Cell{Type: TypeI64, I64: 1}},
+		right: "b",
+	}
+	testParseExpr(t, s, expr)
+
+	s = "a + b * c"
+	expr = &ExprBinOp{op: OP_ADD,
+		left:  "a",
+		right: &ExprBinOp{op: OP_MUL, left: "b", right: "c"},
+	}
+	testParseExpr(t, s, expr)
+
+	s = "(a * b)"
+	expr = &ExprBinOp{op: OP_MUL, left: "a", right: "b"}
+	testParseExpr(t, s, expr)
+
+	s = "(a + b) / c"
+	expr = &ExprBinOp{op: OP_DIV,
+		left:  &ExprBinOp{op: OP_ADD, left: "a", right: "b"},
+		right: "c",
+	}
+	testParseExpr(t, s, expr)
+
+	s = "f or e and not d = a + b * -c"
+	expr = &ExprBinOp{op: OP_OR,
+		left: "f", right: &ExprBinOp{op: OP_AND,
+			left: "e", right: &ExprUnOp{op: OP_NOT,
+				kid: &ExprBinOp{op: OP_EQ,
+					left: "d", right: &ExprBinOp{op: OP_ADD,
+						left: "a", right: &ExprBinOp{op: OP_MUL,
+							left: "b", right: &ExprUnOp{op: OP_NEG,
+								kid: "c"}}}}}}}
+	testParseExpr(t, s, expr)
+
+	s = "not not - - a"
+	expr = &ExprUnOp{op: OP_NOT,
+		kid: &ExprUnOp{op: OP_NOT,
+			kid: &ExprUnOp{op: OP_NEG,
+				kid: &ExprUnOp{op: OP_NEG,
+					kid: "a"}}}}
+	testParseExpr(t, s, expr)
 }

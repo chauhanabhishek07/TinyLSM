@@ -19,7 +19,7 @@ func (db *DB) ExecStmt(stmt any) (result SQLResult, err error) {
 	case *StmtCreatTable:
 		err = db.execCreateTable(stmt)
 	case *StmtSelect:
-		result.Header = stmt.cols
+		result.Header = columnHeaders(stmt.cols)
 		result.Values, err = db.execSelect(stmt)
 	case *StmtInsert:
 		result.Updated, err = db.execInsert(stmt)
@@ -43,14 +43,17 @@ func (db *DB) execCreateTable(stmt *StmtCreatTable) error {
 	return db.createTable(schema)
 }
 
+// execSelect finds the row by primary key and computes each requested
+// expression from it.
 func (db *DB) execSelect(stmt *StmtSelect) ([]Row, error) {
 	schema, err := db.GetSchema(stmt.table)
 	if err != nil {
 		return nil, err
 	}
-	selectedColumns, err := findColumnIndexes(schema.Cols, stmt.cols)
-	if err != nil {
-		return nil, err
+	for _, expr := range stmt.cols {
+		if err := checkExprColumns(&schema, expr); err != nil {
+			return nil, err
+		}
 	}
 	row, err := buildPrimaryKeyRow(&schema, stmt.keys)
 	if err != nil {
@@ -58,13 +61,19 @@ func (db *DB) execSelect(stmt *StmtSelect) ([]Row, error) {
 	}
 
 	found, err := db.Select(&schema, row)
-	if err != nil {
+	if err != nil || !found {
 		return nil, err
 	}
-	if !found {
-		return nil, nil
+
+	resultRow := make(Row, len(stmt.cols))
+	for i, expr := range stmt.cols {
+		cell, err := evalExpr(&schema, row, expr)
+		if err != nil {
+			return nil, err
+		}
+		resultRow[i] = *cell
 	}
-	return []Row{pickCells(row, selectedColumns)}, nil
+	return []Row{resultRow}, nil
 }
 
 func (db *DB) execInsert(stmt *StmtInsert) (int, error) {
@@ -84,8 +93,8 @@ func (db *DB) execInsert(stmt *StmtInsert) (int, error) {
 }
 
 // execUpdate changes the non-key columns named in SET. db.Update needs a
-// complete row, so the current row is loaded first and the new values are
-// written over it.
+// complete row, so the current row is loaded first, the new values are
+// computed from it, and only then written into it.
 func (db *DB) execUpdate(stmt *StmtUpdate) (int, error) {
 	schema, err := db.GetSchema(stmt.table)
 	if err != nil {
@@ -105,8 +114,25 @@ func (db *DB) execUpdate(stmt *StmtUpdate) (int, error) {
 	if err != nil || !found {
 		return 0, err
 	}
-	for _, assignment := range assignments {
-		row[assignment.colIndex] = assignment.value
+
+	// Compute every new value from the row as it is now, before changing
+	// anything: in "set a = a - b, b = a" the second assignment sees the
+	// old value of a.
+	newCells := make([]Cell, len(assignments))
+	for i, assignment := range assignments {
+		cell, err := evalExpr(&schema, row, assignment.expr)
+		if err != nil {
+			return 0, err
+		}
+		column := schema.Cols[assignment.colIndex]
+		if cell.Type != column.Type {
+			return 0, fmt.Errorf("cannot store a %s value in column %q, which is %s",
+				cell.Type, column.Name, column.Type)
+		}
+		newCells[i] = *cell
+	}
+	for i, assignment := range assignments {
+		row[assignment.colIndex] = newCells[i]
 	}
 
 	updated, err := db.Update(&schema, row)
@@ -241,16 +267,15 @@ func checkValuesMatchSchema(schema *Schema, values []Cell) error {
 	return nil
 }
 
-// cellAssignment says: put value into the cell at colIndex.
+// cellAssignment says: set the cell at colIndex to the value of expr.
 type cellAssignment struct {
 	colIndex int
-	value    Cell
+	expr     Expr
 }
-
 // resolveAssignments checks the SET part of an UPDATE and turns column
 // names into positions. Primary key columns cannot be updated, because the
 // key is the row's address in KV.
-func resolveAssignments(schema *Schema, assignments []NamedCell) ([]cellAssignment, error) {
+func resolveAssignments(schema *Schema, assignments []ExprAssign) ([]cellAssignment, error) {
 	resolved := make([]cellAssignment, 0, len(assignments))
 	for _, assignment := range assignments {
 		colIndex := slices.IndexFunc(schema.Cols, func(column Column) bool {
@@ -262,12 +287,38 @@ func resolveAssignments(schema *Schema, assignments []NamedCell) ([]cellAssignme
 		if schema.isPrimaryKeyColumn(colIndex) {
 			return nil, fmt.Errorf("cannot update primary key column %q", assignment.column)
 		}
-		if assignment.value.Type != schema.Cols[colIndex].Type {
-			return nil, fmt.Errorf("value for column %q has the wrong type", assignment.column)
+		if err := checkExprColumns(schema, assignment.expr); err != nil {
+			return nil, err
 		}
-		resolved = append(resolved, cellAssignment{colIndex: colIndex, value: assignment.value})
+		resolved = append(resolved, cellAssignment{colIndex: colIndex, expr: assignment.expr})
 	}
 	return resolved, nil
+}
+
+// checkExprColumns verifies that every column name used in expr exists.
+func checkExprColumns(schema *Schema, expr Expr) error {
+	switch node := expr.(type) {
+	case string:
+		exists := slices.ContainsFunc(schema.Cols, func(column Column) bool {
+			return column.Name == node
+		})
+		if !exists {
+			return fmt.Errorf("column %q not found", node)
+		}
+		return nil
+
+	case *ExprUnOp:
+		return checkExprColumns(schema, node.kid)
+
+	case *ExprBinOp:
+		if err := checkExprColumns(schema, node.left); err != nil {
+			return err
+		}
+		return checkExprColumns(schema, node.right)
+
+	default: // constants contain no columns
+		return nil
+	}
 }
 
 func rowsAffected(changed bool) int {

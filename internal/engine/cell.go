@@ -15,6 +15,7 @@ const (
 	TypeStr CellType = 2
 )
 
+
 // Cell is a single value in a row. Type decides which of the other two
 // fields is meaningful: I64 for TypeI64, Str for TypeStr.
 type Cell struct {
@@ -77,5 +78,16 @@ func (cell *Cell) DecodeVal(data []byte) (rest []byte, err error) {
 
 	default:
 		panic(fmt.Sprintf("cannot decode cell of unknown type %d", cell.Type))
+	}
+}
+// String returns the SQL name of the type.
+func (t CellType) String() string {
+	switch t {
+	case TypeI64:
+		return "int64"
+	case TypeStr:
+		return "string"
+	default:
+		return fmt.Sprintf("type#%d", uint8(t))
 	}
 }

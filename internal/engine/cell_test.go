@@ -1,5 +1,4 @@
 package engine
-
 import (
 	"math/rand/v2"
 	"slices"
