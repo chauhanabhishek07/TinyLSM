@@ -78,7 +78,12 @@ func formatExpr(expr Expr, minPriority int) string {
 		// of the same priority needs parentheses.
 		text := formatExpr(node.left, priority) + " " + node.op.String() + " " + formatExpr(node.right, priority+1)
 		return parenthesizeIf(priority < minPriority, text)
-
+	case *ExprTuple:
+		parts := make([]string, len(node.kids))
+		for i, kid := range node.kids {
+			parts[i] = formatExpr(kid, 0)
+		}
+		return "(" + strings.Join(parts, ", ") + ")"
 	default:
 		return fmt.Sprintf("<%T>", expr)
 	}

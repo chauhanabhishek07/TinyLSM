@@ -41,12 +41,12 @@ func TestSQLExpressionsInSelectAndUpdate(t *testing.T) {
 	assert.Empty(t, result.Values)
 
 	badStatements := []string{
-		"select nope from t where d = 123;",         // unknown column
-		"select nope from t where d = 999;",         // unknown column, even if the row is missing
-		"select a + name from t where d = 123;",     // int64 + string
-		"update t set name = a where d = 123;",      // an int64 value for a string column
-		"update t set d = 1 where d = 123;",         // the primary key cannot change
-		"update t set a = a / 0 where d = 123;",     // division by zero
+		"select nope from t where d = 123;",     // unknown column
+		"select nope from t where d = 999;",     // unknown column, even if the row is missing
+		"select a + name from t where d = 123;", // int64 + string
+		"update t set name = a where d = 123;",  // an int64 value for a string column
+		"update t set d = 1 where d = 123;",     // the primary key cannot change
+		"update t set a = a / 0 where d = 123;", // division by zero
 	}
 	for _, sql := range badStatements {
 		_, err := execSQL(sql)

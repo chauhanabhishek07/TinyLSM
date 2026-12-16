@@ -32,7 +32,15 @@ func evalExpr(schema *Schema, row Row, expr Expr) (*Cell, error) {
 		}
 		return evalUnOp(node.op, operand)
 
+	case *ExprTuple:
+		return nil, errors.New("a tuple can only be used on both sides of a comparison, as in (a, b) > (1, 2)")
+
 	case *ExprBinOp:
+		_, leftIsTuple := node.left.(*ExprTuple)
+		_, rightIsTuple := node.right.(*ExprTuple)
+		if leftIsTuple || rightIsTuple {
+			return evalTupleComparison(schema, row, node)
+		}
 		left, err := evalExpr(schema, row, node.left)
 		if err != nil {
 			return nil, err
@@ -139,35 +147,97 @@ func evalStrArithmetic(op ExprOp, left, right []byte) (*Cell, error) {
 	return &Cell{Type: TypeStr, Str: joined}, nil
 }
 
-// evalComparison compares two integers numerically or two strings byte by
-// byte, and returns 1 or 0.
+// evalComparison compares two cells and returns 1 or 0.
 func evalComparison(op ExprOp, left, right *Cell) (*Cell, error) {
-	var order int // negative if left < right, zero if equal, positive if left > right
-	switch left.Type {
-	case TypeI64:
-		order = cmp.Compare(left.I64, right.I64)
-	case TypeStr:
-		order = bytes.Compare(left.Str, right.Str)
-	default:
-		return nil, fmt.Errorf("operands have unknown type %d", left.Type)
+	order, err := compareCells(left, right)
+	if err != nil {
+		return nil, err
+	}
+	holds, err := orderSatisfies(op, order)
+	if err != nil {
+		return nil, err
+	}
+	return newBoolCell(holds), nil
+}
+
+// compareCells compares two integers numerically or two strings byte by
+// byte. The result is negative if left < right, zero if they are equal and
+// positive if left > right.
+func compareCells(left, right *Cell) (int, error) {
+	if left.Type != right.Type {
+		return 0, fmt.Errorf("cannot compare a %s with a %s", left.Type, right.Type)
 	}
 
+	switch left.Type {
+	case TypeI64:
+		return cmp.Compare(left.I64, right.I64), nil
+	case TypeStr:
+		return bytes.Compare(left.Str, right.Str), nil
+	default:
+		return 0, fmt.Errorf("cannot compare values of unknown type %d", left.Type)
+	}
+}
+
+// orderSatisfies reports whether a comparison operator holds, given how
+// the left side compares to the right side (see compareCells).
+func orderSatisfies(op ExprOp, order int) (bool, error) {
 	switch op {
 	case OP_EQ:
-		return newBoolCell(order == 0), nil
+		return order == 0, nil
 	case OP_NE:
-		return newBoolCell(order != 0), nil
+		return order != 0, nil
 	case OP_LT:
-		return newBoolCell(order < 0), nil
+		return order < 0, nil
 	case OP_LE:
-		return newBoolCell(order <= 0), nil
+		return order <= 0, nil
 	case OP_GT:
-		return newBoolCell(order > 0), nil
+		return order > 0, nil
 	case OP_GE:
-		return newBoolCell(order >= 0), nil
+		return order >= 0, nil
 	default:
-		return nil, fmt.Errorf("operator %s is not a comparison", op)
+		return false, fmt.Errorf("operator %s is not a comparison", op)
 	}
+}
+
+// evalTupleComparison compares two tuples element by element, like tuples
+// in Python: the first pair that differs decides. "(a, b) > (1, 2)" is
+// true when a > 1, or when a = 1 and b > 2.
+func evalTupleComparison(schema *Schema, row Row, node *ExprBinOp) (*Cell, error) {
+	left, leftIsTuple := node.left.(*ExprTuple)
+	right, rightIsTuple := node.right.(*ExprTuple)
+	if !leftIsTuple || !rightIsTuple {
+		return nil, errors.New("a tuple can only be compared with another tuple")
+	}
+	if len(left.kids) != len(right.kids) {
+		return nil, errors.New("tuples of different lengths cannot be compared")
+	}
+
+	order := 0
+	for i := range left.kids {
+		leftCell, err := evalExpr(schema, row, left.kids[i])
+		if err != nil {
+			return nil, err
+		}
+		rightCell, err := evalExpr(schema, row, right.kids[i])
+		if err != nil {
+			return nil, err
+		}
+
+		pairOrder, err := compareCells(leftCell, rightCell)
+		if err != nil {
+			return nil, err
+		}
+		if pairOrder != 0 {
+			order = pairOrder
+			break
+		}
+	}
+
+	holds, err := orderSatisfies(node.op, order)
+	if err != nil {
+		return nil, err
+	}
+	return newBoolCell(holds), nil
 }
 
 // evalLogic applies "and" / "or" to two int64 operands, where 0 is false

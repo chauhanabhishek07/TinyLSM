@@ -6,6 +6,13 @@ import "fmt"
 // arbitrary; only the names matter.
 type ExprOp uint8
 
+// ExprTuple is a parenthesized list of expressions, such as "(a, b)". It
+// can only be used on both sides of a comparison, as in "(a, b) > (1, 2)",
+// which compares the two lists element by element.
+type ExprTuple struct {
+	kids []Expr
+}
+
 const (
 	OP_ADD ExprOp = 1  // +
 	OP_SUB ExprOp = 2  // -

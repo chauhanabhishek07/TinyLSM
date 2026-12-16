@@ -129,19 +129,11 @@ func (p *Parser) nextIsNegativeNumber() bool {
 	return p.pos+1 < len(p.input) && p.input[p.pos] == '-' && isDigit(p.input[p.pos+1])
 }
 
-// parseAtom reads the highest-priority things: a parenthesized expression,
-// a column name or a constant value. A parenthesis starts over from the
-// lowest priority.
+// parseAtom reads the highest-priority things: a parenthesized expression
+// or tuple, a column name, or a constant value.
 func (p *Parser) parseAtom() (Expr, error) {
-	if p.tryPunctuation("(") {
-		inner, err := p.parseExpr()
-		if err != nil {
-			return nil, err
-		}
-		if !p.tryPunctuation(")") {
-			return nil, errors.New("expected ')' to close the parenthesis")
-		}
-		return inner, nil
+	if p.peekPunctuation("(") {
+		return p.parseTuple()
 	}
 
 	if name, ok := p.tryName(); ok {
@@ -153,4 +145,35 @@ func (p *Parser) parseAtom() (Expr, error) {
 		return nil, fmt.Errorf("invalid operand: %w", err)
 	}
 	return constant, nil
+}
+
+// parseTuple reads "( expression {, expression} )". With a single
+// expression the parentheses only group, and the expression itself is
+// returned. With several it is a tuple. Each element starts over from the
+// lowest priority.
+func (p *Parser) parseTuple() (Expr, error) {
+	if !p.tryPunctuation("(") {
+		return nil, errors.New("expected '('")
+	}
+
+	var kids []Expr
+	for {
+		kid, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		kids = append(kids, kid)
+
+		if !p.tryPunctuation(",") {
+			break
+		}
+	}
+	if !p.tryPunctuation(")") {
+		return nil, errors.New("expected ',' or ')' inside parentheses")
+	}
+
+	if len(kids) == 1 {
+		return kids[0], nil
+	}
+	return &ExprTuple{kids: kids}, nil
 }

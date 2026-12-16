@@ -107,12 +107,16 @@ func (p *Parser) tryWord(word string) bool {
 	return true
 }
 
+// peekPunctuation reports whether symbol comes next, without consuming it.
+func (p *Parser) peekPunctuation(symbol string) bool {
+	p.skipSpaces()
+	return strings.HasPrefix(p.input[p.pos:], symbol)
+}
+
 // tryPunctuation consumes a symbol such as "," or ";" if it comes next.
 // Unlike keywords, symbols need no whole-word check.
 func (p *Parser) tryPunctuation(symbol string) bool {
-	p.skipSpaces()
-
-	if !strings.HasPrefix(p.input[p.pos:], symbol) {
+	if !p.peekPunctuation(symbol) {
 		return false
 	}
 	p.pos += len(symbol)

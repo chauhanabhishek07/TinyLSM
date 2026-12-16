@@ -46,10 +46,10 @@ func TestParseWhereIsAnExpression(t *testing.T) {
 
 func TestParseWhereRejectsBadInput(t *testing.T) {
 	badStatements := []string{
-		"select a from t;",              // no WHERE
-		"select a from t where a = 1",   // no semicolon
-		"select a from t where ;",       // empty condition
-		"delete from t where a = ;",     // incomplete condition
+		"select a from t;",            // no WHERE
+		"select a from t where a = 1", // no semicolon
+		"select a from t where ;",     // empty condition
+		"delete from t where a = ;",   // incomplete condition
 	}
 	for _, sql := range badStatements {
 		parser := NewParser(sql)
@@ -58,18 +58,55 @@ func TestParseWhereRejectsBadInput(t *testing.T) {
 	}
 }
 
-func TestMatchAllEq(t *testing.T) {
-	conditions, ok := matchAllEq(parseExprText(t, "a = 1 and b = 'x' and c = -2"), nil)
-	require.True(t, ok)
-	assert.Equal(t, []NamedCell{
-		{column: "a", value: *newI64Cell(1)},
-		{column: "b", value: Cell{Type: TypeStr, Str: []byte("x")}},
-		{column: "c", value: *newI64Cell(-2)},
-	}, conditions)
+func TestMakeRange(t *testing.T) {
+	schema := &Schema{
+		Table: "t",
+		Cols: []Column{
+			{Name: "a", Type: TypeI64},
+			{Name: "b", Type: TypeStr},
+			{Name: "v", Type: TypeI64},
+		},
+		PKey: []int{0, 1}, // (a, b)
+	}
+	wholeTable := RangeReq{StartCmp: OP_GE, StopCmp: OP_LE}
 
-	notAllEq := []string{"a = 1 or b = 2", "a > 1", "a = b", "not a = 1", "a = 1 and b"}
-	for _, text := range notAllEq {
-		_, ok := matchAllEq(parseExprText(t, text), nil)
-		assert.False(t, ok, text)
+	cases := []struct {
+		cond string
+		want RangeReq
+	}{
+		{"a = 1",
+			RangeReq{StartCmp: OP_GE, Start: []Cell{intCell(1)}, StopCmp: OP_LE, Stop: []Cell{intCell(1)}}},
+		{"a = 1 and b = 'x'",
+			RangeReq{StartCmp: OP_GE, Start: []Cell{intCell(1), strCell("x")}, StopCmp: OP_LE, Stop: []Cell{intCell(1), strCell("x")}}},
+		{"(a, b) = (1, 'x')",
+			RangeReq{StartCmp: OP_GE, Start: []Cell{intCell(1), strCell("x")}, StopCmp: OP_LE, Stop: []Cell{intCell(1), strCell("x")}}},
+		{"a > 1",
+			RangeReq{StartCmp: OP_GT, Start: []Cell{intCell(1)}, StopCmp: OP_LE}},
+		{"a >= 1 and a < 5",
+			RangeReq{StartCmp: OP_GE, Start: []Cell{intCell(1)}, StopCmp: OP_LT, Stop: []Cell{intCell(5)}}},
+		{"5 > a", // turned around into: a < 5, which scans downward from 5
+			RangeReq{StartCmp: OP_LT, Start: []Cell{intCell(5)}, StopCmp: OP_GE}},
+		{"a = 1 and b > 'x'",
+			RangeReq{StartCmp: OP_GT, Start: []Cell{intCell(1), strCell("x")}, StopCmp: OP_LE, Stop: []Cell{intCell(1)}}},
+		{"(a, b) > (1, 'x')",
+			RangeReq{StartCmp: OP_GT, Start: []Cell{intCell(1), strCell("x")}, StopCmp: OP_LE}},
+		{"(a, b) <= (1, 'x')",
+			RangeReq{StartCmp: OP_LE, Start: []Cell{intCell(1), strCell("x")}, StopCmp: OP_GE}},
+		{"a > 1 and v = 5", // the non-key part is left to the row filter
+			RangeReq{StartCmp: OP_GT, Start: []Cell{intCell(1)}, StopCmp: OP_LE}},
+		{"a = 1 and b < 'x'",
+			RangeReq{StartCmp: OP_LT, Start: []Cell{intCell(1), strCell("x")}, StopCmp: OP_GE, Stop: []Cell{intCell(1)}}},
+
+		// Conditions that cannot narrow the scan get the whole table.
+		{"b = 'x'", wholeTable}, // not the first key column
+		{"v = 5", wholeTable},   // not a key column
+		{"a = 1 or a = 2", wholeTable},
+		{"not a = 1", wholeTable},
+		{"a > 'x'", wholeTable}, // wrong type for the column
+	}
+
+	for _, c := range cases {
+		got := makeRange(schema, parseExprText(t, c.cond))
+		assert.Equal(t, c.want, *got, c.cond)
 	}
 }

@@ -64,14 +64,14 @@ func TestEvalExprRejectsBadExpressions(t *testing.T) {
 	row := Row{intCell(10), intCell(0), strCell("ab")}
 
 	badExprs := map[string]Expr{
-		"unknown column":              "nope",
-		"division by zero":            &ExprBinOp{op: OP_DIV, left: "a", right: "b"},
-		"mixed types":                 &ExprBinOp{op: OP_ADD, left: "a", right: "s"},
-		"comparing different types":   &ExprBinOp{op: OP_EQ, left: "a", right: "s"},
-		"minus on strings":            &ExprBinOp{op: OP_SUB, left: "s", right: "s"},
-		"and on strings":              &ExprBinOp{op: OP_AND, left: "s", right: "s"},
-		"negating a string":           &ExprUnOp{op: OP_NEG, kid: "s"},
-		"unknown node type":           3.5,
+		"unknown column":            "nope",
+		"division by zero":          &ExprBinOp{op: OP_DIV, left: "a", right: "b"},
+		"mixed types":               &ExprBinOp{op: OP_ADD, left: "a", right: "s"},
+		"comparing different types": &ExprBinOp{op: OP_EQ, left: "a", right: "s"},
+		"minus on strings":          &ExprBinOp{op: OP_SUB, left: "s", right: "s"},
+		"and on strings":            &ExprBinOp{op: OP_AND, left: "s", right: "s"},
+		"negating a string":         &ExprUnOp{op: OP_NEG, kid: "s"},
+		"unknown node type":         3.5,
 	}
 	for name, expr := range badExprs {
 		_, err := evalExpr(schema, row, expr)

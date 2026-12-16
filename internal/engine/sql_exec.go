@@ -43,39 +43,6 @@ func (db *DB) execCreateTable(stmt *StmtCreatTable) error {
 	return db.createTable(schema)
 }
 
-// execSelect finds the row by primary key and computes each requested
-// expression from it.
-func (db *DB) execSelect(stmt *StmtSelect) ([]Row, error) {
-	schema, err := db.GetSchema(stmt.table)
-	if err != nil {
-		return nil, err
-	}
-	for _, expr := range stmt.cols {
-		if err := checkExprColumns(&schema, expr); err != nil {
-			return nil, err
-		}
-	}
-	row, err := matchPKey(&schema, stmt.cond)
-	if err != nil {
-		return nil, err
-	}
-
-	found, err := db.Select(&schema, row)
-	if err != nil || !found {
-		return nil, err
-	}
-
-	resultRow := make(Row, len(stmt.cols))
-	for i, expr := range stmt.cols {
-		cell, err := evalExpr(&schema, row, expr)
-		if err != nil {
-			return nil, err
-		}
-		resultRow[i] = *cell
-	}
-	return []Row{resultRow}, nil
-}
-
 func (db *DB) execInsert(stmt *StmtInsert) (int, error) {
 	schema, err := db.GetSchema(stmt.table)
 	if err != nil {
@@ -92,15 +59,94 @@ func (db *DB) execInsert(stmt *StmtInsert) (int, error) {
 	return rowsAffected(inserted), nil
 }
 
-// execUpdate changes the non-key columns named in SET. db.Update needs a
-// complete row, so the current row is loaded first, the new values are
-// computed from it, and only then written into it.
-func (db *DB) execUpdate(stmt *StmtUpdate) (int, error) {
+// execCond starts a scan over the part of the table that can match cond.
+func (db *DB) execCond(schema *Schema, cond Expr) (*RowIterator, error) {
+	return db.Range(schema, makeRange(schema, cond))
+}
+
+// findRows returns every row that satisfies cond, in primary key order. The
+// range from makeRange decides which rows are visited, and each visited row
+// is then checked against the complete condition.
+//
+// The rows are collected before the caller changes anything, because
+// changing the KV while an iterator is open is not safe.
+func (db *DB) findRows(schema *Schema, cond Expr) ([]Row, error) {
+	if err := checkExprColumns(schema, cond); err != nil {
+		return nil, err
+	}
+
+	iter, err := db.execCond(schema, cond)
+	if err != nil {
+		return nil, err
+	}
+
+	var rows []Row
+	for ; err == nil && iter.Valid(); err = iter.Next() {
+		row := iter.Row()
+		matches, matchErr := rowMatches(schema, row, cond)
+		if matchErr != nil {
+			return nil, matchErr
+		}
+		if matches {
+			rows = append(rows, row)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// rowMatches evaluates a WHERE condition for one row. A condition is true
+// when it produces a number other than 0.
+func rowMatches(schema *Schema, row Row, cond Expr) (bool, error) {
+	result, err := evalExpr(schema, row, cond)
+	if err != nil {
+		return false, err
+	}
+	if result.Type != TypeI64 {
+		return false, errors.New("a WHERE condition must produce a number (0 means false), not a string")
+	}
+	return result.I64 != 0, nil
+}
+
+// execSelect computes the requested expressions for every matching row.
+func (db *DB) execSelect(stmt *StmtSelect) ([]Row, error) {
 	schema, err := db.GetSchema(stmt.table)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	row, err := matchPKey(&schema, stmt.cond)
+	for _, expr := range stmt.cols {
+		if err := checkExprColumns(&schema, expr); err != nil {
+			return nil, err
+		}
+	}
+
+	rows, err := db.findRows(&schema, stmt.cond)
+	if err != nil {
+		return nil, err
+	}
+
+	var output []Row
+	for _, row := range rows {
+		resultRow := make(Row, len(stmt.cols))
+		for i, expr := range stmt.cols {
+			cell, err := evalExpr(&schema, row, expr)
+			if err != nil {
+				return nil, err
+			}
+			resultRow[i] = *cell
+		}
+		output = append(output, resultRow)
+	}
+	return output, nil
+}
+
+// execUpdate changes the non-key columns named in SET in every matching
+// row. All new rows are computed before any is written, so an error while
+// computing (such as a division by zero) leaves the table unchanged.
+func (db *DB) execUpdate(stmt *StmtUpdate) (int, error) {
+	schema, err := db.GetSchema(stmt.table)
 	if err != nil {
 		return 0, err
 	}
@@ -110,56 +156,73 @@ func (db *DB) execUpdate(stmt *StmtUpdate) (int, error) {
 		return 0, err
 	}
 
-	found, err := db.Select(&schema, row)
-	if err != nil || !found {
-		return 0, err
-	}
-
-	// Compute every new value from the row as it is now, before changing
-	// anything: in "set a = a - b, b = a" the second assignment sees the
-	// old value of a.
-	newCells := make([]Cell, len(assignments))
-	for i, assignment := range assignments {
-		cell, err := evalExpr(&schema, row, assignment.expr)
-		if err != nil {
-			return 0, err
-		}
-		column := schema.Cols[assignment.colIndex]
-		if cell.Type != column.Type {
-			return 0, fmt.Errorf("cannot store a %s value in column %q, which is %s",
-				cell.Type, column.Name, column.Type)
-		}
-		newCells[i] = *cell
-	}
-	for i, assignment := range assignments {
-		row[assignment.colIndex] = newCells[i]
-	}
-
-	updated, err := db.Update(&schema, row)
+	rows, err := db.findRows(&schema, stmt.cond)
 	if err != nil {
 		return 0, err
 	}
-	return rowsAffected(updated), nil
+
+	newRows := make([]Row, len(rows))
+	for i, row := range rows {
+		newRows[i], err = computeUpdatedRow(&schema, row, assignments)
+		if err != nil {
+			return 0, err
+		}
+	}
+
+	count := 0
+	for _, newRow := range newRows {
+		updated, err := db.Update(&schema, newRow)
+		if err != nil {
+			return count, err
+		}
+		count += rowsAffected(updated)
+	}
+	return count, nil
 }
 
+// computeUpdatedRow returns a copy of row with the assignments applied.
+// Every right-hand side is evaluated against the old row: in
+// "set a = a - b, b = a" the second assignment sees the old value of a.
+func computeUpdatedRow(schema *Schema, row Row, assignments []cellAssignment) (Row, error) {
+	newRow := slices.Clone(row)
+	for _, assignment := range assignments {
+		cell, err := evalExpr(schema, row, assignment.expr)
+		if err != nil {
+			return nil, err
+		}
+
+		column := schema.Cols[assignment.colIndex]
+		if cell.Type != column.Type {
+			return nil, fmt.Errorf("cannot store a %s value in column %q, which is %s",
+				cell.Type, column.Name, column.Type)
+		}
+		newRow[assignment.colIndex] = *cell
+	}
+	return newRow, nil
+}
+
+// execDelete removes every matching row.
 func (db *DB) execDelete(stmt *StmtDelete) (int, error) {
 	schema, err := db.GetSchema(stmt.table)
 	if err != nil {
 		return 0, err
 	}
-	row, err := matchPKey(&schema, stmt.cond)
+
+	rows, err := db.findRows(&schema, stmt.cond)
 	if err != nil {
 		return 0, err
 	}
 
-	deleted, err := db.Delete(&schema, row)
-	if err != nil {
-		return 0, err
+	count := 0
+	for _, row := range rows {
+		deleted, err := db.Delete(&schema, row)
+		if err != nil {
+			return count, err
+		}
+		count += rowsAffected(deleted)
 	}
-	return rowsAffected(deleted), nil
+	return count, nil
 }
-
-// ---- helpers ----
 
 // schemaFromStmt checks a CREATE TABLE statement and turns it into a Schema.
 func schemaFromStmt(stmt *StmtCreatTable) (Schema, error) {
@@ -272,6 +335,7 @@ type cellAssignment struct {
 	colIndex int
 	expr     Expr
 }
+
 // resolveAssignments checks the SET part of an UPDATE and turns column
 // names into positions. Primary key columns cannot be updated, because the
 // key is the row's address in KV.
@@ -315,7 +379,13 @@ func checkExprColumns(schema *Schema, expr Expr) error {
 			return err
 		}
 		return checkExprColumns(schema, node.right)
-
+	case *ExprTuple:
+		for _, kid := range node.kids {
+			if err := checkExprColumns(schema, kid); err != nil {
+				return err
+			}
+		}
+		return nil
 	default: // constants contain no columns
 		return nil
 	}

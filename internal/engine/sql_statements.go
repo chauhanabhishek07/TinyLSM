@@ -28,13 +28,12 @@ type StmtCreatTable struct {
 	cols  []Column
 	pkey  []string // names of the primary key columns
 }
+
 // ExprAssign is one "column = expression" item of an UPDATE's SET list.
 type ExprAssign struct {
 	column string
 	expr   Expr
 }
-
-
 
 // StmtInsert is: INSERT INTO table VALUES (value...);
 type StmtInsert struct {
@@ -48,7 +47,6 @@ type StmtUpdate struct {
 	cond  Expr         // the WHERE condition
 	value []ExprAssign // SET assignments
 }
-
 
 // StmtDelete is: DELETE FROM table WHERE cond;
 type StmtDelete struct {
@@ -221,7 +219,7 @@ func (p *Parser) parseUpdate(stmt *StmtUpdate) error {
 	if !p.tryKeyword("SET") {
 		return errors.New("expected SET after the table name")
 	}
-		for {
+	for {
 		var assignment ExprAssign
 		if err := p.parseAssign(&assignment); err != nil {
 			return err
