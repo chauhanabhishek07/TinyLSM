@@ -55,7 +55,7 @@ func (db *DB) execSelect(stmt *StmtSelect) ([]Row, error) {
 			return nil, err
 		}
 	}
-	row, err := buildPrimaryKeyRow(&schema, stmt.keys)
+	row, err := matchPKey(&schema, stmt.cond)
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +100,7 @@ func (db *DB) execUpdate(stmt *StmtUpdate) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	row, err := buildPrimaryKeyRow(&schema, stmt.keys)
+	row, err := matchPKey(&schema, stmt.cond)
 	if err != nil {
 		return 0, err
 	}
@@ -147,7 +147,7 @@ func (db *DB) execDelete(stmt *StmtDelete) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	row, err := buildPrimaryKeyRow(&schema, stmt.keys)
+	row, err := matchPKey(&schema, stmt.cond)
 	if err != nil {
 		return 0, err
 	}

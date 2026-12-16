@@ -15,11 +15,11 @@ type NamedCell struct {
 	value  Cell
 }
 
-// StmtSelect is: SELECT cols FROM table WHERE keys;
+// StmtSelect is: SELECT cols FROM table WHERE cond;
 type StmtSelect struct {
 	table string
-	cols  []Expr      // what to return: column names or expressions
-	keys  []NamedCell // WHERE conditions; they must name the primary key
+	cols  []Expr // what to return: column names or expressions
+	cond  Expr   // the WHERE condition
 }
 
 // StmtCreatTable is: CREATE TABLE table (cols..., PRIMARY KEY (pkey...));
@@ -42,17 +42,18 @@ type StmtInsert struct {
 	value []Cell // one value per column, in column order
 }
 
-// StmtUpdate is: UPDATE table SET value... WHERE keys;
+// StmtUpdate is: UPDATE table SET value... WHERE cond;
 type StmtUpdate struct {
 	table string
-	keys  []NamedCell  // WHERE conditions; they must name the primary key
+	cond  Expr         // the WHERE condition
 	value []ExprAssign // SET assignments
 }
 
-// StmtDelete is: DELETE FROM table WHERE keys;
+
+// StmtDelete is: DELETE FROM table WHERE cond;
 type StmtDelete struct {
 	table string
-	keys  []NamedCell
+	cond  Expr // the WHERE condition
 }
 
 // ---- choosing the statement type ----
@@ -126,7 +127,8 @@ func (p *Parser) parseSelect(stmt *StmtSelect) error {
 	}
 	stmt.table = table
 
-	return p.parseWhere(&stmt.keys)
+	stmt.cond, err = p.parseWhere()
+	return err
 }
 
 // parseCreateTable reads what follows CREATE TABLE:
@@ -231,7 +233,8 @@ func (p *Parser) parseUpdate(stmt *StmtUpdate) error {
 		}
 	}
 
-	return p.parseWhere(&stmt.keys)
+	stmt.cond, err = p.parseWhere()
+	return err
 }
 
 // parseDelete reads what follows DELETE FROM:
@@ -244,31 +247,25 @@ func (p *Parser) parseDelete(stmt *StmtDelete) error {
 	}
 	stmt.table = table
 
-	return p.parseWhere(&stmt.keys)
+	stmt.cond, err = p.parseWhere()
+	return err
 }
 
-// ---- smaller pieces shared by the statements ----
-
-// parseWhere reads: WHERE <column> = <value> {AND <column> = <value>} ;
+// parseWhere reads: WHERE <expression> ;
 // It also consumes the semicolon that ends the statement.
-func (p *Parser) parseWhere(conditions *[]NamedCell) error {
+func (p *Parser) parseWhere() (Expr, error) {
 	if !p.tryKeyword("WHERE") {
-		return errors.New("expected a WHERE clause")
+		return nil, errors.New("expected a WHERE clause")
 	}
 
-	for {
-		var condition NamedCell
-		if err := p.parseEqual(&condition); err != nil {
-			return err
-		}
-		*conditions = append(*conditions, condition)
-
-		if !p.tryKeyword("AND") {
-			break
-		}
+	cond, err := p.parseExpr()
+	if err != nil {
+		return nil, err
 	}
-
-	return p.expectSemicolon()
+	if err := p.expectSemicolon(); err != nil {
+		return nil, err
+	}
+	return cond, nil
 }
 
 // parseEqual reads "<column> = <value>".
