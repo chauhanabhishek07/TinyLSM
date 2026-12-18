@@ -2,9 +2,9 @@ package engine
 
 import "bytes"
 
-// RangedKVIter walks over a KV like KVIterator, but stops at a bound.
+// RangedKVIter walks over a KV like its iterator, but stops at a bound.
 type RangedKVIter struct {
-	iter KVIterator
+	iter SortedKVIter
 	stop []byte
 	desc bool // true: walk toward smaller keys
 }
@@ -32,7 +32,7 @@ func (kv *KV) Range(start, stop []byte, desc bool) (*RangedKVIter, error) {
 		}
 	}
 
-	return &RangedKVIter{iter: *iter, stop: stop, desc: desc}, nil
+	return &RangedKVIter{iter: iter, stop: stop, desc: desc}, nil
 }
 
 // Valid reports whether the iterator points at an entry that is still

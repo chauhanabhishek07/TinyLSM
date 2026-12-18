@@ -13,37 +13,25 @@ import (
 	"slices"
 )
 
-// SortedKV is a read-only collection of key-value pairs in ascending key
-// order. The SSTable writer takes its input through this interface, so it
-// does not care where the data comes from.
-type SortedKV interface {
-	Size() int                   // the number of keys
-	Iter() (SortedKVIter, error) // an iterator at the first key
-}
-
-// SortedKVIter walks over a SortedKV in key order. KVIterator implements it.
-type SortedKVIter interface {
-	Valid() bool
-	Key() []byte
-	Val() []byte
-	Next() error
-	Prev() error
-}
-
 // SortedFile is an SSTable: a file of sorted key-value pairs that supports
 // lookups and iteration without being loaded into memory. It is written
-// once and never modified.
+// once and never modified. It holds only live keys, never deletions.
 //
 // File layout (all numbers are little-endian):
 //
-//	| n keys (8) | offset 1 (8) | ... | offset n (8) | KV 1 | ... | KV n |
+//	| n keys (8) | offset 1 (8) | ... | offset n (8) | gap | KV 1 | ... | KV n |
 //
 // where each KV is
 //
 //	| key length (4) | value length (4) | key | value |
 //
 // The offset array lets entry i be found directly, which makes binary
-// search possible on the file itself.
+// search possible on the file itself. The gap exists because space for the
+// offsets is reserved before the number of keys is known; it takes up no
+// disk space on filesystems that support sparse files.
+//
+// A SortedFile with an empty FileName is an empty level that lives only in
+// memory.
 type SortedFile struct {
 	FileName string
 	fp       *os.File
@@ -53,7 +41,6 @@ type SortedFile struct {
 
 var (
 	_ SortedKV     = (*SortedFile)(nil)
-	_ SortedKVIter = (*KVIterator)(nil)
 	_ SortedKVIter = (*SortedFileIter)(nil)
 )
 
@@ -65,16 +52,19 @@ const (
 
 var errCorruptedFile = errors.New("corrupted file")
 
-// dataStart is the position of the first KV: the key count plus the offset
-// array come before it.
+// dataStart is the position of the first KV when room for nkeys offsets
+// has been reserved.
 func dataStart(nkeys int) int64 {
 	return keyCountSize + offsetSize*int64(nkeys)
 }
 
 // ---- building ----
 
-// CreateFromSorted writes all the pairs of source to a new file and leaves
-// the file open for reading.
+// CreateFromSorted writes the live entries of source to a new file and
+// leaves the file open for reading. Deleted entries are dropped, since this
+// file is the lowest level and there is nothing below for them to hide.
+// source.EstimatedSize() must not be smaller than the number of live
+// entries.
 //
 // It overwrites any file that already has this name, and it does so in
 // place, which is not atomic. To replace a file that is in use, create the
@@ -85,7 +75,7 @@ func (file *SortedFile) CreateFromSorted(source SortedKV) error {
 		return err
 	}
 
-	size, err := writeSortedFile(fp, source)
+	count, size, err := writeSortedFile(fp, source)
 	if err == nil {
 		err = fp.Sync() // the data must be on disk ...
 	}
@@ -98,28 +88,30 @@ func (file *SortedFile) CreateFromSorted(source SortedKV) error {
 		return err
 	}
 
-	file.fp, file.nkeys, file.size = fp, source.Size(), size
+	file.fp, file.nkeys, file.size = fp, count, size
 	return nil
 }
 
-// writeSortedFile writes the whole SSTable and returns its size.
-func writeSortedFile(fp *os.File, source SortedKV) (int64, error) {
-	writer, err := newSortedFileWriter(fp, source.Size())
-	if err != nil {
-		return 0, err
-	}
+// writeSortedFile writes the whole SSTable and returns the number of keys
+// written and the size of the file.
+func writeSortedFile(fp *os.File, source SortedKV) (count int, size int64, err error) {
+	writer := newSortedFileWriter(fp, source.EstimatedSize())
 
 	iter, err := source.Iter()
 	for ; err == nil && iter.Valid(); err = iter.Next() {
+		if iter.Deleted() {
+			continue
+		}
 		if addErr := writer.add(iter.Key(), iter.Val()); addErr != nil {
-			return 0, addErr
+			return 0, 0, addErr
 		}
 	}
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
-	return writer.finish()
+	size, err = writer.finish()
+	return writer.count, size, err
 }
 
 // sortedFileWriter writes an SSTable in a single pass. The file has two
@@ -127,33 +119,30 @@ func writeSortedFile(fp *os.File, source SortedKV) (int64, error) {
 // KV data. Each region has its own buffer, so many small writes become a
 // few big ones.
 type sortedFileWriter struct {
-	nkeys       int // the number of keys that will be added
-	count       int // the number added so far
+	target      io.WriterAt
+	capacity    int // how many offsets fit in the space reserved for the offset array
+	count       int // how many keys have been added
 	offsets     *bufio.Writer
 	entries     *bufio.Writer
 	nextOffset  int64 // where the next KV will start
 	previousKey []byte
 }
 
-func newSortedFileWriter(fp io.WriterAt, nkeys int) (*sortedFileWriter, error) {
-	firstEntry := dataStart(nkeys)
-	writer := &sortedFileWriter{
-		nkeys:      nkeys,
-		offsets:    bufio.NewWriter(&positionedWriter{target: fp, position: 0}),
-		entries:    bufio.NewWriter(&positionedWriter{target: fp, position: firstEntry}),
+func newSortedFileWriter(target io.WriterAt, estimatedSize int) *sortedFileWriter {
+	firstEntry := dataStart(estimatedSize)
+	return &sortedFileWriter{
+		target:     target,
+		capacity:   estimatedSize,
+		offsets:    bufio.NewWriter(&positionedWriter{target: target, position: keyCountSize}),
+		entries:    bufio.NewWriter(&positionedWriter{target: target, position: firstEntry}),
 		nextOffset: firstEntry,
 	}
-
-	if err := writeUint64(writer.offsets, uint64(nkeys)); err != nil {
-		return nil, err
-	}
-	return writer, nil
 }
 
 // add appends one key-value pair. Keys must come in strictly ascending order.
 func (w *sortedFileWriter) add(key, val []byte) error {
-	if w.count == w.nkeys {
-		return fmt.Errorf("the source has more than the %d keys it announced", w.nkeys)
+	if w.count == w.capacity {
+		return fmt.Errorf("the source has more entries than its estimated size of %d", w.capacity)
 	}
 	if w.count > 0 && bytes.Compare(w.previousKey, key) >= 0 {
 		return errors.New("keys must be in strictly ascending order")
@@ -182,17 +171,24 @@ func (w *sortedFileWriter) add(key, val []byte) error {
 	return nil
 }
 
-// finish checks that every announced key was added, flushes both buffers
-// and returns the size of the file.
+// finish flushes both buffers, writes the true number of keys at the start
+// of the file, and returns the size of the file.
 func (w *sortedFileWriter) finish() (int64, error) {
-	if w.count != w.nkeys {
-		return 0, fmt.Errorf("the source announced %d keys but provided %d", w.nkeys, w.count)
-	}
 	if err := w.offsets.Flush(); err != nil {
 		return 0, err
 	}
 	if err := w.entries.Flush(); err != nil {
 		return 0, err
+	}
+
+	var countBytes [keyCountSize]byte
+	binary.LittleEndian.PutUint64(countBytes[:], uint64(w.count))
+	if _, err := w.target.WriteAt(countBytes[:], 0); err != nil {
+		return 0, err
+	}
+
+	if w.count == 0 {
+		return keyCountSize, nil // only the count was written
 	}
 	return w.nextOffset, nil
 }
@@ -221,9 +217,16 @@ func writeUint64(w io.Writer, value uint64) error {
 
 // ---- opening and reading ----
 
-// Open opens an existing SSTable for reading.
+// Open opens the SSTable for reading. A file that does not exist yet is
+// created empty, and an empty file is a file with no keys. With no
+// FileName, the file is an empty level that lives only in memory.
 func (file *SortedFile) Open() error {
-	fp, err := os.Open(file.FileName)
+	if file.FileName == "" {
+		file.fp, file.nkeys, file.size = nil, 0, 0
+		return nil
+	}
+
+	fp, err := createFileSync(file.FileName)
 	if err != nil {
 		return err
 	}
@@ -245,6 +248,9 @@ func readSortedFileHeader(fp *os.File) (nkeys int, size int64, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
+	if info.Size() == 0 {
+		return 0, 0, nil // a new file: no keys yet
+	}
 
 	var countBytes [keyCountSize]byte
 	if _, err := fp.ReadAt(countBytes[:], 0); err != nil {
@@ -259,7 +265,10 @@ func readSortedFileHeader(fp *os.File) (nkeys int, size int64, err error) {
 	return int(count), info.Size(), nil
 }
 
+// Close closes the file. The SortedFile is empty afterwards, until it is
+// opened again.
 func (file *SortedFile) Close() error {
+	file.nkeys, file.size = 0, 0
 	if file.fp == nil {
 		return nil
 	}
@@ -268,8 +277,8 @@ func (file *SortedFile) Close() error {
 	return err
 }
 
-// Size returns the number of keys in the file.
-func (file *SortedFile) Size() int {
+// EstimatedSize returns the number of keys in the file, which is exact.
+func (file *SortedFile) EstimatedSize() int {
 	return file.nkeys
 }
 
@@ -324,9 +333,9 @@ func (file *SortedFile) keyAt(pos int) ([]byte, error) {
 // ---- iterating ----
 
 // SortedFileIter walks over the entries of a SortedFile in key order. Like
-// KVIterator it has two out-of-range positions, -1 and the number of keys,
-// and it can step back from them into range. Moving reads from disk, so it
-// can fail, and the entry is read right after the move.
+// SortedArrayIter it has two out-of-range positions, -1 and the number of
+// keys, and it can step back from them into range. Moving reads from disk,
+// so it can fail, and the entry is read right after the move.
 type SortedFileIter struct {
 	file *SortedFile
 	pos  int
@@ -384,6 +393,12 @@ func (iter *SortedFileIter) Key() []byte {
 func (iter *SortedFileIter) Val() []byte {
 	ensure(iter.Valid(), "Val called on an iterator that is out of range")
 	return iter.val
+}
+
+// Deleted is always false: an SSTable holds live keys only.
+func (iter *SortedFileIter) Deleted() bool {
+	ensure(iter.Valid(), "Deleted called on an iterator that is out of range")
+	return false
 }
 
 // Next moves to the next (larger) key.

@@ -60,3 +60,16 @@ func (log *Log) discardTail() error {
 	}
 	return log.fp.Sync()
 }
+
+// Truncate empties the log, which releases its disk space. It is called
+// after the log's contents have been moved into the main file.
+func (log *Log) Truncate() error {
+	if err := log.fp.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := log.fp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	log.valid = 0
+	return log.fp.Sync()
+}

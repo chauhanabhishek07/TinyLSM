@@ -10,13 +10,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// miscountedSource announces a different number of keys than it contains.
-type miscountedSource struct {
+// sourceWithEstimate reports a different EstimatedSize than the number of
+// entries it holds.
+type sourceWithEstimate struct {
 	SortedArray
-	announcedSize int
+	estimate int
 }
 
-func (source *miscountedSource) Size() int { return source.announcedSize }
+func (source *sourceWithEstimate) EstimatedSize() int { return source.estimate }
 
 func TestSortedFileRoundTripAndSeek(t *testing.T) {
 	path := ".test_sorted_file_roundtrip"
@@ -29,13 +30,13 @@ func TestSortedFileRoundTripAndSeek(t *testing.T) {
 	}
 
 	created := SortedFile{FileName: path}
-	require.Nil(t, created.CreateFromSorted(&SortedArray{keys, vals}))
+	require.Nil(t, created.CreateFromSorted(&SortedArray{keys: keys, vals: vals}))
 	require.Nil(t, created.Close())
 
 	file := SortedFile{FileName: path}
 	require.Nil(t, file.Open()) // a fresh instance reads what was written
 	defer file.Close()
-	assert.Equal(t, 100, file.Size())
+	assert.Equal(t, 100, file.EstimatedSize())
 
 	// Walk forward over everything.
 	count := 0
@@ -89,10 +90,9 @@ func TestSortedFileRejectsBadSources(t *testing.T) {
 	keys := [][]byte{[]byte("a"), []byte("b")}
 	vals := [][]byte{[]byte("1"), []byte("2")}
 	badSources := map[string]SortedKV{
-		"keys out of order": &SortedArray{[][]byte{[]byte("b"), []byte("a")}, vals},
-		"duplicate keys":    &SortedArray{[][]byte{[]byte("a"), []byte("a")}, vals},
-		"too many keys":     &miscountedSource{SortedArray{keys, vals}, 1},
-		"too few keys":      &miscountedSource{SortedArray{keys, vals}, 3},
+		"keys out of order":  &SortedArray{keys: [][]byte{[]byte("b"), []byte("a")}, vals: vals},
+		"duplicate keys":     &SortedArray{keys: [][]byte{[]byte("a"), []byte("a")}, vals: vals},
+		"estimate too small": &sourceWithEstimate{SortedArray{keys: keys, vals: vals}, 1},
 	}
 
 	for name, source := range badSources {
@@ -104,6 +104,39 @@ func TestSortedFileRejectsBadSources(t *testing.T) {
 	}
 }
 
+func TestSortedFileDropsDeletedKeysAndAllowsAnOverestimate(t *testing.T) {
+	path := ".test_sorted_file_deleted"
+	defer os.Remove(path)
+
+	source := &sourceWithEstimate{
+		SortedArray: SortedArray{
+			keys:    [][]byte{[]byte("a"), []byte("b"), []byte("c")},
+			vals:    [][]byte{[]byte("1"), nil, []byte("3")},
+			deleted: []bool{false, true, false},
+		},
+		estimate: 10, // room for 10 offsets is reserved, only 2 are used
+	}
+
+	created := SortedFile{FileName: path}
+	require.Nil(t, created.CreateFromSorted(source))
+	assert.Equal(t, 2, created.EstimatedSize())
+	require.Nil(t, created.Close())
+
+	file := SortedFile{FileName: path}
+	require.Nil(t, file.Open())
+	defer file.Close()
+	assert.Equal(t, 2, file.EstimatedSize())
+
+	var keys []string
+	iter, err := file.Iter()
+	for ; err == nil && iter.Valid(); err = iter.Next() {
+		assert.False(t, iter.Deleted())
+		keys = append(keys, string(iter.Key()))
+	}
+	require.Nil(t, err)
+	assert.Equal(t, []string{"a", "c"}, keys)
+}
+
 func TestSortedFileDetectsCorruption(t *testing.T) {
 	path := ".test_sorted_file_corrupt"
 	defer os.Remove(path)
@@ -111,7 +144,7 @@ func TestSortedFileDetectsCorruption(t *testing.T) {
 	keys := [][]byte{[]byte("a"), []byte("b"), []byte("c")}
 	vals := [][]byte{[]byte("1"), []byte("22"), []byte("333")}
 	created := SortedFile{FileName: path}
-	require.Nil(t, created.CreateFromSorted(&SortedArray{keys, vals}))
+	require.Nil(t, created.CreateFromSorted(&SortedArray{keys: keys, vals: vals}))
 	require.Nil(t, created.Close())
 
 	// Cut the end of the last entry off: the header is still fine, so Open
@@ -130,13 +163,51 @@ func TestSortedFileDetectsCorruption(t *testing.T) {
 	assert.NotNil(t, err)
 
 	// Files whose header cannot be right are refused by Open.
-	headerlessFiles := map[string][]byte{
+	brokenFiles := map[string][]byte{
 		"too short to hold the key count": {1, 2, 3},
 		"claims an impossible key count":  bytes.Repeat([]byte{0xff}, 16),
 	}
-	for name, content := range headerlessFiles {
+	for name, content := range brokenFiles {
 		require.Nil(t, os.WriteFile(path, content, 0o644))
 		broken := SortedFile{FileName: path}
 		assert.NotNil(t, broken.Open(), name)
 	}
+}
+
+func TestSortedFileEmptyMissingAndUnnamed(t *testing.T) {
+	path := ".test_sorted_file_empty"
+	defer os.Remove(path)
+
+	assertEmpty := func(file *SortedFile) {
+		assert.Equal(t, 0, file.EstimatedSize())
+
+		iter, err := file.Iter()
+		require.Nil(t, err)
+		assert.False(t, iter.Valid())
+
+		iter, err = file.Seek([]byte("x"))
+		require.Nil(t, err)
+		assert.False(t, iter.Valid())
+	}
+
+	// A file with no content has no keys.
+	require.Nil(t, os.WriteFile(path, nil, 0o644))
+	file := SortedFile{FileName: path}
+	require.Nil(t, file.Open())
+	assertEmpty(&file)
+	require.Nil(t, file.Close())
+
+	// A file that does not exist is created empty.
+	require.Nil(t, os.Remove(path))
+	require.Nil(t, file.Open())
+	assertEmpty(&file)
+	require.Nil(t, file.Close())
+	_, err := os.Stat(path)
+	assert.Nil(t, err)
+
+	// With no name there is no file at all: an empty level in memory.
+	unnamed := SortedFile{}
+	require.Nil(t, unnamed.Open())
+	assertEmpty(&unnamed)
+	assert.Nil(t, unnamed.Close())
 }

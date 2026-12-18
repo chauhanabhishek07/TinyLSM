@@ -18,3 +18,14 @@ func createFileSync(file string) (*os.File, error) {
 	}
 	return fp, nil
 }
+
+
+// renameSync atomically replaces dst with src, then syncs the directory so
+// that the rename itself survives a power failure. On Windows dst must not
+// be open.
+func renameSync(src string, dst string) error {
+	if err := os.Rename(src, dst); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(dst))
+}
