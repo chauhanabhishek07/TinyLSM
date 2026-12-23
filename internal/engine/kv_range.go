@@ -35,14 +35,11 @@ func (tx *KVTX) Range(start, stop []byte, desc bool) (*RangedKVIter, error) {
 	return &RangedKVIter{iter: iter, stop: stop, desc: desc}, nil
 }
 
-// Range is Range of a transaction that holds nothing, so it sees the
-// committed data.
+// Range is Range of an untracked view of the committed data: see
+// readOnlyView. For concurrent code, use a transaction.
 func (kv *KV) Range(start, stop []byte, desc bool) (*RangedKVIter, error) {
-	tx := kv.NewTX()
-	defer tx.Abort()
-	return tx.Range(start, stop, desc)
+	return kv.readOnlyView().Range(start, stop, desc)
 }
-
 // Valid reports whether the iterator points at an entry that is still
 // inside the range.
 func (iter *RangedKVIter) Valid() bool {

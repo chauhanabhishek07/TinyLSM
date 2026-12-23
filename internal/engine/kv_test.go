@@ -1,9 +1,11 @@
 package engine
+
 import (
 	"bytes"
 	"fmt"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -291,4 +293,137 @@ func TestKVSeek(t *testing.T) {
 	require.Nil(t, err)
 	assert.False(t, iter.Valid())
 	tx.Abort()
+}
+
+func TestKVSnapshot(t *testing.T) {
+	kv := KV{}
+	kv.Options.Dirpath = "test_db"
+	defer os.RemoveAll(kv.Options.Dirpath)
+
+	os.RemoveAll(kv.Options.Dirpath)
+	err := kv.Open()
+	require.Nil(t, err)
+	defer kv.Close()
+
+	updated, err := kv.Set([]byte("k1"), []byte("v1"))
+	assert.True(t, updated && err == nil)
+	updated, err = kv.Set([]byte("k2"), []byte("v2"))
+	assert.True(t, updated && err == nil)
+
+	tx1, tx2 := kv.NewTX(), kv.NewTX()
+	val, ok, err := tx1.Get([]byte("k1"))
+	assert.True(t, string(val) == "v1" && ok && err == nil)
+	val, ok, err = tx1.Get([]byte("k2"))
+	assert.True(t, string(val) == "v2" && ok && err == nil)
+
+	updated, err = tx2.Del([]byte("k1"))
+	assert.True(t, updated && err == nil)
+	updated, err = tx2.Set([]byte("k2"), []byte("xxx"))
+	assert.True(t, updated && err == nil)
+
+	val, ok, err = tx1.Get([]byte("k1"))
+	assert.True(t, string(val) == "v1" && ok && err == nil)
+	val, ok, err = tx1.Get([]byte("k2"))
+	assert.True(t, string(val) == "v2" && ok && err == nil)
+
+	_, ok, err = tx2.Get([]byte("k1"))
+	assert.True(t, !ok && err == nil)
+	val, ok, err = tx2.Get([]byte("k2"))
+	assert.True(t, string(val) == "xxx" && ok && err == nil)
+
+	err = tx2.Commit()
+	require.Nil(t, err)
+
+	_, ok, err = kv.Get([]byte("k1"))
+	assert.True(t, !ok && err == nil)
+	val, ok, err = kv.Get([]byte("k2"))
+	assert.True(t, string(val) == "xxx" && ok && err == nil)
+
+	val, ok, err = tx1.Get([]byte("k1"))
+	assert.True(t, string(val) == "v1" && ok && err == nil)
+	val, ok, err = tx1.Get([]byte("k2"))
+	assert.True(t, string(val) == "v2" && ok && err == nil)
+	tx1.Abort()
+}
+
+func TestTXConflict(t *testing.T) {
+	kv := KV{}
+	kv.Options.Dirpath = "test_db"
+	defer os.RemoveAll(kv.Options.Dirpath)
+
+	os.RemoveAll(kv.Options.Dirpath)
+	err := kv.Open()
+	require.Nil(t, err)
+	defer kv.Close()
+
+	updated, err := kv.Set([]byte("k1"), []byte("v1"))
+	assert.True(t, updated && err == nil)
+
+	tx1, tx2 := kv.NewTX(), kv.NewTX()
+	updated, err = tx1.Set([]byte("k1"), []byte("x"))
+	assert.True(t, updated && err == nil)
+	updated, err = tx2.Set([]byte("k1"), []byte("y"))
+	assert.True(t, updated && err == nil)
+
+	err = tx1.Commit()
+	assert.Nil(t, err)
+	err = tx2.Commit()
+	assert.Equal(t, ErrTXConflict, err)
+
+	updated, err = kv.Set([]byte("k1"), []byte("z"))
+	assert.True(t, updated && err == nil)
+}
+
+func TestKVAutoCompact(t *testing.T) {
+	kv := KV{}
+	kv.Options.Dirpath = "test_db"
+	kv.Options.LogShreshold = 1
+	kv.Options.AutoCompact = true
+	defer os.RemoveAll(kv.Options.Dirpath)
+
+	os.RemoveAll(kv.Options.Dirpath)
+	err := kv.Open()
+	require.Nil(t, err)
+
+	N := 20
+	for i := 0; i < N; i++ {
+		data := fmt.Sprintf("k%d", i)
+		updated, err := kv.Set([]byte(data), []byte(data))
+		assert.True(t, updated && err == nil)
+	}
+	kv.Close()
+
+	time.Sleep(time.Millisecond * 10)
+	assert.True(t, kv.version > 10)
+}
+
+func TestKVClosing(t *testing.T) {
+	kv := KV{}
+	kv.Options.Dirpath = "test_db"
+	kv.Options.AutoCompact = true
+	defer os.RemoveAll(kv.Options.Dirpath)
+
+	os.RemoveAll(kv.Options.Dirpath)
+	err := kv.Open()
+	require.Nil(t, err)
+
+	updated, err := kv.Set([]byte("k1"), []byte("v1"))
+	require.True(t, updated && err == nil)
+
+	t0 := time.Now()
+	started := make(chan struct{}, 1)
+	go func() {
+		tx := kv.NewTX()
+		defer tx.Abort()
+		started <- struct{}{}
+		time.Sleep(20 * time.Millisecond)
+		val, ok, err := kv.Get([]byte("k1"))
+		assert.True(t, err == nil && ok && string(val) == "v1")
+	}()
+	<-started
+
+	err = kv.Close()
+	require.Nil(t, err)
+	duration := time.Since(t0).Milliseconds()
+	assert.True(t, duration >= 20)
 }

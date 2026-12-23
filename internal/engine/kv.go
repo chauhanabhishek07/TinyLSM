@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // The files of a database, inside KVOptions.Dirpath.
@@ -37,6 +39,9 @@ type KVOptions struct {
 	// levels small, so it means 2. A bigger factor gives fewer levels but
 	// more merging.
 	GrowthFactor float32
+
+	// AutoCompact runs Compact in a background goroutine after commits.
+	AutoCompact bool
 }
 
 func (options KVOptions) growthFactor() float32 {
@@ -53,20 +58,47 @@ func (options KVOptions) growthFactor() float32 {
 //	mem   the newest changes, in memory (the "MemTable"), including deletions
 //	main  SSTable levels, from the newest and smallest to the oldest and biggest
 //
-// All reads and changes go through transactions (see KVTX). KV also offers
-// single operations, each of which is a transaction by itself.
+// All reads and changes go through transactions (see KVTX), which are
+// isolated from each other by snapshots and conflict detection. KV also
+// offers single operations, each of which is a transaction by itself.
 //
-// A key can exist in several levels, and then the newest one wins. Compact
-// turns the log into a new level and merges levels that are too close in
-// size, so that the number of levels stays small. The metadata store records
-// the list of level files, so that switching to a new list is atomic.
+// A KV can be used from several goroutines. Two locks are involved:
+//
+//	mu       protects the fields below. It is only ever held for short,
+//	         memory-only work, so starting a transaction never waits for the disk.
+//	commit   makes commits one at a time, and also covers log compaction.
+//	         It is held during disk writes. When both are needed, commit
+//	         is taken first.
 type KV struct {
 	Options KVOptions
 	meta    KVMetaStore
 	log     Log
-	mem     SortedArray
 	main    []*SortedFile
 	version uint64 // the version of the last SSTable that was created
+
+	// Guarded by mu. mem is replaced as a whole and its arrays are never
+	// modified, so a transaction can keep reading the one it copied.
+	mem           SortedArray
+	snapshot      uint64        // counts successful commits that changed something
+	history       []updatedKey  // keys of recent commits, oldest first
+	ongoing       []*KVTX       // running transactions, oldest first
+	levelsVersion uint64        // grows whenever the level list (main) changes
+	retired       []retiredFile // replaced SSTables that a transaction may still read
+	closed        bool
+
+	mu         sync.Mutex
+	commit     sync.Mutex
+	compacting sync.Mutex // one Compact at a time
+	updated    chan struct{}
+	closing    chan struct{}
+	threads    sync.WaitGroup // running transactions and the compaction goroutine
+}
+
+// retiredFile is an SSTable that is no longer part of the tree, but that
+// transactions started before the replacement can still be reading.
+type retiredFile struct {
+	file      *SortedFile
+	retiredAt uint64 // levelsVersion right after the file left the tree
 }
 
 // Open opens the database in Options.Dirpath, creating the directory and
@@ -120,19 +152,70 @@ func (kv *KV) Open() (err error) {
 		return err
 	}
 	kv.removeUnusedSSTables()
+
+	kv.mu.Lock()
+	kv.closing = make(chan struct{})
+	kv.closed = false
+	kv.ongoing, kv.history, kv.retired = nil, nil, nil
+	kv.mu.Unlock()
+
+	if kv.Options.AutoCompact {
+		kv.startCompactThread()
+	}
 	return nil
 }
 
-// Close closes everything that Open opened. Closing twice does no harm.
+// Close stops the compaction goroutine, waits for all running transactions
+// to end, and closes the files. A transaction that is never committed or
+// aborted makes Close wait forever. Closing twice does no harm. Starting a
+// transaction after Close has begun is not supported.
 func (kv *KV) Close() error {
+	kv.mu.Lock()
+	if kv.closing != nil && !kv.closed {
+		kv.closed = true
+		close(kv.closing) // wakes the compactor and the writers waiting for it
+	}
+	kv.mu.Unlock()
+
+	kv.threads.Wait()
+
 	errs := []error{kv.log.Close()}
 	for _, file := range kv.main {
 		errs = append(errs, file.Close())
 	}
+	for _, old := range kv.retired {
+		fileName := old.file.FileName
+		errs = append(errs, old.file.Close())
+		_ = os.Remove(fileName)
+	}
 	errs = append(errs, kv.meta.Close())
 
-	kv.main = nil
+	kv.main, kv.retired = nil, nil
 	return errors.Join(errs...)
+}
+
+// startCompactThread starts the goroutine that runs Compact whenever
+// commits have woken it up. It sleeps on the channel, so it uses no CPU
+// while there is nothing to do.
+func (kv *KV) startCompactThread() {
+	updated := make(chan struct{}, max(1, kv.Options.LogShreshold))
+	closing := kv.closing
+	kv.updated = updated
+
+	kv.threads.Add(1)
+	go func() {
+		defer kv.threads.Add(-1)
+		for {
+			select {
+			case <-updated:
+			case <-closing:
+				return
+			}
+			if err := kv.Compact(); err != nil {
+				fmt.Fprintln(os.Stderr, "KV.Compact:", err)
+			}
+		}
+	}()
 }
 
 // removeUnusedSSTables deletes the SSTable files that the metadata does not
@@ -197,19 +280,22 @@ func newestEntries(entries []Entry) SortedArray {
 //  2. Neighbouring levels that are too close in size are merged into one
 //     (compactSSTable), from the top, until none are.
 //
-// Nothing calls it automatically yet: a single merge can take long, and
-// doing it in the background needs concurrency.
-//
-// Iterators and transactions obtained before Compact must not be used
-// afterwards.
+// With Options.AutoCompact, a background goroutine calls it after commits.
+// It can also be called directly. Calls run one at a time. Transactions
+// that are running keep their view of the data, because the files they read
+// are only deleted after they end.
 func (kv *KV) Compact() error {
-	size := kv.mem.EstimatedSize()
-	if size > 0 && size >= kv.Options.LogShreshold {
+	kv.compacting.Lock()
+	defer kv.compacting.Unlock()
+
+	if kv.logIsFull() {
 		if err := kv.compactLog(); err != nil {
 			return err
 		}
 	}
 
+	// Only Compact changes kv.main, and calls are serialized, so reading it
+	// here without mu is safe.
 	for level := 0; level < len(kv.main)-1; {
 		if !kv.shouldMerge(level) {
 			level++
@@ -226,6 +312,14 @@ func (kv *KV) Compact() error {
 	return nil
 }
 
+func (kv *KV) logIsFull() bool {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+
+	size := kv.mem.EstimatedSize()
+	return size > 0 && size >= kv.Options.LogShreshold
+}
+
 // shouldMerge reports whether a level is too close in size to the level
 // below it. The lower level must have at least GrowthFactor times as many
 // keys as the upper one, otherwise the two are merged.
@@ -238,10 +332,18 @@ func (kv *KV) shouldMerge(level int) bool {
 // compactLog turns mem into a new SSTable on top of the existing levels,
 // and empties mem and the log.
 //
+// It holds the commit lock the whole time: no commit may add to the log or
+// to mem while they are being emptied. Transactions can still start and
+// read. The new level and the empty mem become visible together, so a
+// transaction never sees the same changes twice or not at all.
+//
 // If a crash comes after the new level has been recorded but before the log
 // is emptied, the log is replayed on top of a level that already holds
 // those changes, which gives the same result.
 func (kv *KV) compactLog() error {
+	kv.commit.Lock()
+	defer kv.commit.Unlock()
+
 	var source SortedKV = &kv.mem
 	if len(kv.main) == 0 {
 		// The new SSTable is the last level: nothing below it needs to be hidden.
@@ -258,9 +360,13 @@ func (kv *KV) compactLog() error {
 		_ = newFile.Close() // the file stays on disk: see commitLevels
 		return err
 	}
-	kv.main = levels
 
-	kv.mem.Clear()
+	kv.mu.Lock()
+	kv.main = levels
+	kv.mem = SortedArray{} // a new array: running transactions keep the old one
+	kv.levelsVersion++
+	kv.mu.Unlock()
+
 	return kv.log.Truncate()
 }
 
@@ -268,6 +374,10 @@ func (kv *KV) compactLog() error {
 //
 // The newer level wins on duplicate keys. If the lower level is the last
 // one, deletion markers are dropped, since there is nothing below them.
+//
+// The two old files are not deleted at once: a running transaction may be
+// reading them. They are retired, and removed when the last transaction
+// that started before the merge has ended.
 func (kv *KV) compactSSTable(level int) error {
 	upper, lower := kv.main[level], kv.main[level+1]
 
@@ -286,16 +396,56 @@ func (kv *KV) compactSSTable(level int) error {
 		_ = merged.Close()
 		return err
 	}
-	kv.main = levels
 
-	// The two merged files are no longer referenced: close and delete them.
-	// If a delete fails, the next Open removes the file.
-	for _, old := range []*SortedFile{upper, lower} {
-		fileName := old.FileName
-		_ = old.Close()
+	kv.mu.Lock()
+	kv.main = levels
+	kv.levelsVersion++
+	kv.retired = append(kv.retired,
+		retiredFile{file: upper, retiredAt: kv.levelsVersion},
+		retiredFile{file: lower, retiredAt: kv.levelsVersion},
+	)
+	kv.mu.Unlock()
+
+	kv.removeUnusedRetiredFiles()
+	return nil
+}
+
+// removeUnusedRetiredFiles closes and deletes the retired SSTables that no
+// running transaction can read. If a delete fails, the next Open removes
+// the file.
+func (kv *KV) removeUnusedRetiredFiles() {
+	kv.mu.Lock()
+	unused := kv.takeUnusedRetired()
+	kv.mu.Unlock()
+
+	for _, file := range unused {
+		fileName := file.FileName
+		_ = file.Close()
 		_ = os.Remove(fileName)
 	}
-	return nil
+}
+
+// takeUnusedRetired removes the files that no transaction can read from the
+// retired list and returns them. A transaction can read a file that was
+// retired at version v if it started before v. The oldest running
+// transaction is first in ongoing. The caller holds mu.
+func (kv *KV) takeUnusedRetired() []*SortedFile {
+	oldestView := uint64(math.MaxUint64) // no transactions: everything is unused
+	if len(kv.ongoing) > 0 {
+		oldestView = kv.ongoing[0].levelsVersion
+	}
+
+	var unused []*SortedFile
+	stillUsed := kv.retired[:0]
+	for _, old := range kv.retired {
+		if old.retiredAt <= oldestView {
+			unused = append(unused, old.file)
+		} else {
+			stillUsed = append(stillUsed, old)
+		}
+	}
+	kv.retired = stillUsed
+	return unused
 }
 
 // createSSTable writes the entries of source to a new SSTable with a file

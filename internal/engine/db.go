@@ -53,16 +53,20 @@ func (db *DB) Delete(schema *Schema, row Row) (deleted bool, err error) {
 	deleted, err = tx.deleteRow(schema, row)
 	return abortOrCommit(tx, deleted, err)
 }
-
-// Range returns an iterator over the committed rows inside the range. The
-// iterator reads through a transaction that holds nothing, so there is
-// nothing to release.
+// readOnlyView is a transaction that the KV does not track, so there is
+// nothing to release. See KV.readOnlyView for its limits.
+func (db *DB) readOnlyView() *DBTX {
+	return &DBTX{kv: db.KV.readOnlyView(), tables: map[string]Schema{}}
+}
+// Range returns an iterator over the committed rows inside the range. In
+// concurrent code, use NewTX and DBTX.Range instead.
 func (db *DB) Range(schema *Schema, req *RangeReq) (*RowIterator, error) {
-	return db.NewTX().Range(schema, req)
+	return db.readOnlyView().Range(schema, req)
 }
 
 // Seek returns an iterator over the committed rows from the first one whose
-// primary key is >= the primary key in row, up to the end of the table.
+// primary key is >= the primary key in row, up to the end of the table. In
+// concurrent code, use NewTX and DBTX.Seek instead.
 func (db *DB) Seek(schema *Schema, row Row) (*RowIterator, error) {
-	return db.NewTX().Seek(schema, row)
+	return db.readOnlyView().Seek(schema, row)
 }
