@@ -225,6 +225,8 @@ func (db *DB) execDelete(stmt *StmtDelete) (int, error) {
 }
 
 // schemaFromStmt checks a CREATE TABLE statement and turns it into a Schema.
+// The primary key becomes Indices[0], and the secondary indexes follow in
+// the order they were declared.
 func schemaFromStmt(stmt *StmtCreatTable) (Schema, error) {
 	if len(stmt.cols) == 0 {
 		return Schema{}, errors.New("a table needs at least one column")
@@ -244,11 +246,48 @@ func schemaFromStmt(stmt *StmtCreatTable) (Schema, error) {
 		return Schema{}, fmt.Errorf("column %q appears twice in the PRIMARY KEY", duplicate)
 	}
 
-	pkeyIndexes, err := findColumnIndexes(stmt.cols, stmt.pkey)
+	primaryKey, err := findColumnIndexes(stmt.cols, stmt.pkey)
 	if err != nil {
 		return Schema{}, err
 	}
-	return Schema{Table: stmt.table, Cols: stmt.cols, PKey: pkeyIndexes}, nil
+
+	indices := [][]int{primaryKey}
+	for _, names := range stmt.indices {
+		index, err := buildIndexColumns(stmt.cols, names, primaryKey)
+		if err != nil {
+			return Schema{}, err
+		}
+		indices = append(indices, index)
+	}
+	if len(indices) > maxIndices {
+		return Schema{}, fmt.Errorf("a table can have at most %d indexes besides the primary key", maxIndices-1)
+	}
+
+	return Schema{Table: stmt.table, Cols: stmt.cols, Indices: indices}, nil
+}
+
+// buildIndexColumns turns the column names of a secondary index into column
+// positions, and appends the primary key columns that the index does not
+// contain yet. That makes the keys of the index unique and leads from an
+// entry to its row.
+func buildIndexColumns(cols []Column, names []string, primaryKey []int) ([]int, error) {
+	if len(names) == 0 {
+		return nil, errors.New("an index needs at least one column")
+	}
+	if duplicate, found := findDuplicate(names); found {
+		return nil, fmt.Errorf("column %q appears twice in an index", duplicate)
+	}
+
+	index, err := findColumnIndexes(cols, names)
+	if err != nil {
+		return nil, err
+	}
+	for _, colIndex := range primaryKey {
+		if !slices.Contains(index, colIndex) {
+			index = append(index, colIndex)
+		}
+	}
+	return index, nil
 }
 
 // findDuplicate returns the first name that appears twice, if any.
@@ -282,13 +321,15 @@ func findColumnIndexes(columns []Column, names []string) ([]int, error) {
 // key cells are filled in and whose other cells are empty. The conditions
 // must name exactly the primary key columns, in any order.
 func buildPrimaryKeyRow(schema *Schema, conditions []NamedCell) (Row, error) {
-	if len(conditions) != len(schema.PKey) {
+	primaryKey := schema.primaryKey() // the column positions of Indices[0]
+
+	if len(conditions) != len(primaryKey) {
 		return nil, fmt.Errorf("WHERE must name exactly the %d primary key column(s) of table %q",
-			len(schema.PKey), schema.Table)
+			len(primaryKey), schema.Table)
 	}
 
 	row := schema.NewRow()
-	for _, colIndex := range schema.PKey {
+	for _, colIndex := range primaryKey {
 		column := schema.Cols[colIndex]
 
 		conditionIndex := slices.IndexFunc(conditions, func(condition NamedCell) bool {

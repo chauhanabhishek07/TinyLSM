@@ -15,7 +15,7 @@ func exprTestSchema() *Schema {
 			{Name: "b", Type: TypeI64},
 			{Name: "s", Type: TypeStr},
 		},
-		PKey: []int{0},
+		Indices: [][]int{{0}},
 	}
 }
 

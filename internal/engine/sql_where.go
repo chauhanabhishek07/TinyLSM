@@ -2,21 +2,17 @@ package engine
 
 import "slices"
 
-// makeRange builds the key range to scan for a condition.
+// This file looks at a WHERE condition and works out which part of which
+// index can contain matching rows, as a key range.
 //
-// Rows are sorted by primary key, so equalities on the leading key columns
-// pin down a prefix, and one range condition on the next key column can
-// narrow it further:
-//
-//	a = 1                  rows whose a is 1
-//	a = 1 and b > 5        rows after (1, 5) among those
-//	a > 1                  everything after the rows whose a is 1
-//	(a, b) > (1, 5)        everything after the key (1, 5)
-//
-// Direction: a condition with a lower bound (>, >=), or with only
-// equalities, scans upward. A condition with only an upper bound (<, <=)
-// scans downward from that bound, so "a <= 5" returns the rows with the
-// largest a first.
+// The range is only an optimization: it has to include every matching
+// row, but may include more. The rows inside it are still checked against
+// the whole condition (see findRows), so a loose range never gives a wrong
+// answer. A condition we cannot narrow simply gets the whole primary key.
+
+// makeRange builds the key range to scan for a condition, using the index
+// that the condition narrows the most. On a tie the lower index number
+// wins, so the primary key is preferred.
 func makeRange(schema *Schema, cond Expr) *RangeReq {
 	var comparisons []keyComparison
 	for _, part := range flattenAnd(cond) {
@@ -25,17 +21,48 @@ func makeRange(schema *Schema, cond Expr) *RangeReq {
 		}
 	}
 
-	// Without bounds, scan the rows that share the equality prefix (or the
-	// whole table if there is no prefix).
-	prefix := equalityPrefix(schema, comparisons)
-	req := &RangeReq{StartCmp: OP_GE, Start: prefix, StopCmp: OP_LE, Stop: prefix}
+	var best *RangeReq
+	bestScore := -1
+	for indexNo := range schema.Indices {
+		req, score := makeRangeByIndex(schema, indexNo, comparisons)
+		if score > bestScore { // strictly better: a tie keeps the earlier index
+			best, bestScore = req, score
+		}
+	}
+	return best
+}
+
+// makeRangeByIndex builds the range for one index, and scores it by the
+// number of key columns that the condition constrains.
+//
+// Entries are sorted by the columns of the index, so equalities on the
+// leading columns pin down a prefix, and one range condition on the next
+// column can narrow it further. For the index (a, b):
+//
+//	a = 1                  entries whose a is 1
+//	a = 1 and b > 5        entries after (1, 5) among those
+//	a > 1                  everything after the entries whose a is 1
+//	(a, b) > (1, 5)        everything after the key (1, 5)
+//
+// Direction: a condition with a lower bound (>, >=), or with only
+// equalities, scans upward. A condition with only an upper bound (<, <=)
+// scans downward from that bound, so "a <= 5" returns the entries with the
+// largest a first.
+func makeRangeByIndex(schema *Schema, indexNo int, comparisons []keyComparison) (req *RangeReq, score int) {
+	index := schema.Indices[indexNo]
+
+	// Without bounds, scan the entries that share the equality prefix (or the
+	// whole index if there is no prefix).
+	prefix := equalityPrefix(schema, index, comparisons)
+	req = &RangeReq{IndexNo: indexNo, StartCmp: OP_GE, Start: prefix, StopCmp: OP_LE, Stop: prefix}
+	score = len(prefix)
 
 	haveLowerBound, haveUpperBound := false, false
 	for _, comparison := range comparisons {
 		if comparison.op == OP_EQ {
 			continue // already part of the prefix
 		}
-		bound, ok := keyBound(schema, comparison, prefix)
+		bound, ok := keyBound(schema, index, comparison, prefix)
 		if !ok {
 			continue
 		}
@@ -45,24 +72,27 @@ func makeRange(schema *Schema, cond Expr) *RangeReq {
 			if !haveLowerBound {
 				req.StartCmp, req.Start = comparison.op, bound
 				haveLowerBound = true
+				score++
 			}
 		case OP_LT, OP_LE:
 			if !haveUpperBound {
 				req.StopCmp, req.Stop = comparison.op, bound
 				haveUpperBound = true
+				score++
 			}
 		}
 	}
 
 	if haveUpperBound && !haveLowerBound {
 		// Start at the upper bound and walk down to the start of the prefix
-		// (or of the table).
-		return &RangeReq{
+		// (or of the index).
+		req = &RangeReq{
+			IndexNo:  indexNo,
 			StartCmp: req.StopCmp, Start: req.Stop,
 			StopCmp: OP_GE, Stop: prefix,
 		}
 	}
-	return req
+	return req, score
 }
 
 // flattenAnd lists the parts of a condition joined by AND:
@@ -157,20 +187,20 @@ func splitColumnsAndConstants(columnSide, constantSide Expr) (columns []string, 
 	return nil, nil, false
 }
 
-// keyColumnOffset finds where the compared columns sit in the primary key.
-// They must be consecutive key columns in key order, and each value must
-// have the type of its column. The result is the position of the first
-// column in the key (0 for the first key column).
-func keyColumnOffset(schema *Schema, comparison keyComparison) (int, bool) {
-	offset := slices.IndexFunc(schema.PKey, func(colIndex int) bool {
+// keyColumnOffset finds where the compared columns sit in the index. They
+// must be consecutive columns of the index in index order, and each value
+// must have the type of its column. The result is the position of the first
+// column in the index (0 for the first column).
+func keyColumnOffset(schema *Schema, index []int, comparison keyComparison) (int, bool) {
+	offset := slices.IndexFunc(index, func(colIndex int) bool {
 		return schema.Cols[colIndex].Name == comparison.columns[0]
 	})
-	if offset < 0 || offset+len(comparison.columns) > len(schema.PKey) {
+	if offset < 0 || offset+len(comparison.columns) > len(index) {
 		return 0, false
 	}
 
 	for i, name := range comparison.columns {
-		column := schema.Cols[schema.PKey[offset+i]]
+		column := schema.Cols[index[offset+i]]
 		if column.Name != name || column.Type != comparison.values[i].Type {
 			return 0, false
 		}
@@ -179,15 +209,15 @@ func keyColumnOffset(schema *Schema, comparison keyComparison) (int, bool) {
 }
 
 // equalityPrefix collects the values that the condition fixes for the
-// leading primary key columns, with no gaps: for the key (a, b, c),
+// leading columns of the index, with no gaps: for the index (a, b, c),
 // "a = 1 and c = 3" fixes only a.
-func equalityPrefix(schema *Schema, comparisons []keyComparison) []Cell {
-	fixedValues := map[int]Cell{} // position in the key -> required value
+func equalityPrefix(schema *Schema, index []int, comparisons []keyComparison) []Cell {
+	fixedValues := map[int]Cell{} // position in the index -> required value
 	for _, comparison := range comparisons {
 		if comparison.op != OP_EQ {
 			continue
 		}
-		offset, ok := keyColumnOffset(schema, comparison)
+		offset, ok := keyColumnOffset(schema, index, comparison)
 		if !ok {
 			continue
 		}
@@ -197,7 +227,7 @@ func equalityPrefix(schema *Schema, comparisons []keyComparison) []Cell {
 	}
 
 	var prefix []Cell
-	for position := 0; position < len(schema.PKey); position++ {
+	for position := 0; position < len(index); position++ {
 		value, ok := fixedValues[position]
 		if !ok {
 			break
@@ -209,10 +239,10 @@ func equalityPrefix(schema *Schema, comparisons []keyComparison) []Cell {
 
 // keyBound returns the key prefix that a >, >=, < or <= comparison ends at,
 // if the comparison can limit the range. That is the case when it starts at
-// the first key column (like a tuple), or when it continues right after the
-// equality prefix ("a = 1 and b > 5" gives the bound [1, 5]).
-func keyBound(schema *Schema, comparison keyComparison, prefix []Cell) ([]Cell, bool) {
-	offset, ok := keyColumnOffset(schema, comparison)
+// the first column of the index (like a tuple), or when it continues right
+// after the equality prefix ("a = 1 and b > 5" gives the bound [1, 5]).
+func keyBound(schema *Schema, index []int, comparison keyComparison, prefix []Cell) ([]Cell, bool) {
+	offset, ok := keyColumnOffset(schema, index, comparison)
 	switch {
 	case !ok:
 		return nil, false

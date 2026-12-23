@@ -26,7 +26,7 @@ func TestRangeWithKeyPrefixes(t *testing.T) {
 	schema := &Schema{
 		Table: "pairs",
 		Cols:  []Column{{Name: "a", Type: TypeI64}, {Name: "b", Type: TypeStr}},
-		PKey:  []int{0, 1},
+		Indices: [][]int{{0, 1}},
 	}
 	for _, a := range []int64{-1, 1, 2, 3} {
 		for _, b := range []string{"x", "y"} {
@@ -84,7 +84,7 @@ func TestRangeRejectsBadRequests(t *testing.T) {
 	schema := &Schema{
 		Table: "t",
 		Cols:  []Column{{Name: "k", Type: TypeI64}},
-		PKey:  []int{0},
+		Indices: [][]int{{0}},
 	}
 
 	badRequests := map[string]*RangeReq{

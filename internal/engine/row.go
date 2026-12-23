@@ -8,19 +8,23 @@ import (
 
 // Row holds one cell per column of its table, in the schema's column order.
 //
-// In the key-value store a row is split in two:
+// In the key-value store a table has one set of keys per index:
 //
-//	key   = table name | 0x00 | for each primary key column (in PKey order):
-//	        [type byte][cell in key format] | 0x00
-//	value = the other columns, in schema order, in value format
+//	primary key (index 0)
+//	    key   = table name | 0x00 | 0 | the primary key columns | 0x00
+//	    value = the other columns
+//	secondary index n
+//	    key   = table name | 0x00 | n | the columns of the index | 0x00
+//	    value = empty
 //
-// The key format preserves sort order, so rows come out of the KV sorted
-// by their primary key.
+// Each column in a key is written as [type byte][cell in key format]. The
+// key format preserves sort order, so entries come out of the KV sorted by
+// the columns of their index.
 type Row []Cell
 
 // ErrOutOfRange is returned by DecodeKey for a key that belongs to a
-// different table. Scans use it to know they have left their table.
-var ErrOutOfRange = errors.New("key does not belong to this table")
+// different index or table. Scans use it to know they have left their index.
+var ErrOutOfRange = errors.New("key does not belong to this index")
 
 const (
 	// keyTerminator ends every full key. It makes a full key sort after the
@@ -33,42 +37,49 @@ const (
 	plusInfinityByte byte = 0xff
 )
 
-// EncodeKey returns the KV key for this row. Only the primary key cells
-// need to be filled in, so Select and Delete can use it too.
-func (row Row) EncodeKey(schema *Schema) []byte {
-	row.mustHaveOneCellPerColumn(schema)
+func ensureIndexExists(schema *Schema, indexNo int) {
+	ensure(0 <= indexNo && indexNo < len(schema.Indices),
+		"table %q has no index number %d", schema.Table, indexNo)
+}
 
-	keyCells := make([]Cell, len(schema.PKey))
-	for i, colIndex := range schema.PKey {
+// EncodeKey returns the KV key of this row in one index. For the primary
+// key (index 0) only the primary key cells need to be filled in.
+func (row Row) EncodeKey(schema *Schema, indexNo int) []byte {
+	row.mustHaveOneCellPerColumn(schema)
+	ensureIndexExists(schema, indexNo)
+
+	index := schema.Indices[indexNo]
+	keyCells := make([]Cell, len(index))
+	for i, colIndex := range index {
 		keyCells[i] = row[colIndex]
 	}
 
-	key := encodeKeyCells(schema, keyCells)
+	key := encodeKeyCells(schema, indexNo, keyCells)
 	return append(key, keyTerminator)
 }
 
-// EncodeKeyPrefix encodes the first few primary key cells, for range
+// EncodeKeyPrefix encodes the first few cells of an index key, for range
 // queries that give only a prefix of the key. The result is padded so that
 // it can be compared with full keys: with +infinity (positive == true) it
 // sorts after every key starting with the prefix, otherwise (-infinity) it
 // sorts before all of them.
-func EncodeKeyPrefix(schema *Schema, prefix []Cell, positive bool) []byte {
-	key := encodeKeyCells(schema, prefix)
+func EncodeKeyPrefix(schema *Schema, indexNo int, prefix []Cell, positive bool) []byte {
+	key := encodeKeyCells(schema, indexNo, prefix)
 	if positive {
 		key = append(key, plusInfinityByte)
 	}
 	return key
 }
 
-// encodeKeyCells returns the table prefix followed by the given cells,
-// which must be the first primary key columns, in PKey order. A type byte
-// before each cell guarantees that no column starts with 0xff.
-func encodeKeyCells(schema *Schema, cells []Cell) []byte {
-	if err := validateKeyCells(schema, cells); err != nil {
+// encodeKeyCells returns the key prefix of an index followed by the given
+// cells, which must be the first columns of that index, in order. A type
+// byte before each cell guarantees that no column starts with 0xff.
+func encodeKeyCells(schema *Schema, indexNo int, cells []Cell) []byte {
+	if err := validateKeyCells(schema, indexNo, cells); err != nil {
 		panic(err) // callers that handle user input validate first
 	}
 
-	key := schema.keyPrefix()
+	key := schema.keyPrefix(indexNo)
 	for _, cell := range cells {
 		key = append(key, byte(cell.Type))
 		key = cell.EncodeKey(key)
@@ -76,43 +87,50 @@ func encodeKeyCells(schema *Schema, cells []Cell) []byte {
 	return key
 }
 
-// validateKeyCells checks that cells can be the first cells of a primary
-// key of the table: not too many, and of the right types.
-func validateKeyCells(schema *Schema, cells []Cell) error {
-	if len(cells) > len(schema.PKey) {
-		return fmt.Errorf("%d key values given, but the primary key of table %q has %d columns",
-			len(cells), schema.Table, len(schema.PKey))
+// validateKeyCells checks that cells can be the first cells of a key of the
+// index: the index exists, there are not too many cells, and their types fit.
+func validateKeyCells(schema *Schema, indexNo int, cells []Cell) error {
+	if indexNo < 0 || indexNo >= len(schema.Indices) {
+		return fmt.Errorf("table %q has no index number %d", schema.Table, indexNo)
+	}
+
+	index := schema.Indices[indexNo]
+	if len(cells) > len(index) {
+		return fmt.Errorf("%d key values given, but index %d of table %q has only %d columns",
+			len(cells), indexNo, schema.Table, len(index))
 	}
 	for i, cell := range cells {
-		column := schema.Cols[schema.PKey[i]]
+		column := schema.Cols[index[i]]
 		if cell.Type != column.Type {
-			return fmt.Errorf("key value %d has type %d, but primary key column %q has type %d",
+			return fmt.Errorf("key value %d has type %d, but column %q has type %d",
 				i+1, cell.Type, column.Name, column.Type)
 		}
 	}
 	return nil
 }
 
-// DecodeKey fills in the primary key cells of the row from a KV key. It
-// returns ErrOutOfRange if the key belongs to another table.
-func (row Row) DecodeKey(schema *Schema, key []byte) error {
+// DecodeKey fills in the cells of the row that are part of the index, from
+// a KV key. For a secondary index that includes the primary key cells. It
+// returns ErrOutOfRange if the key belongs to another index or table.
+func (row Row) DecodeKey(schema *Schema, indexNo int, key []byte) error {
 	row.mustHaveOneCellPerColumn(schema)
+	ensureIndexExists(schema, indexNo)
 
-	data, hasTablePrefix := bytes.CutPrefix(key, schema.keyPrefix())
-	if !hasTablePrefix {
+	data, hasPrefix := bytes.CutPrefix(key, schema.keyPrefix(indexNo))
+	if !hasPrefix {
 		return ErrOutOfRange
 	}
 
-	for _, colIndex := range schema.PKey {
+	for _, colIndex := range schema.Indices[indexNo] {
 		column := schema.Cols[colIndex]
 
 		if len(data) == 0 || CellType(data[0]) != column.Type {
-			return fmt.Errorf("key has no value of type %d for primary key column %q", column.Type, column.Name)
+			return fmt.Errorf("key has no value of type %d for column %q", column.Type, column.Name)
 		}
 		row[colIndex] = Cell{Type: column.Type}
 		rest, err := row[colIndex].DecodeKey(data[1:]) // skip the type byte
 		if err != nil {
-			return fmt.Errorf("decoding primary key column %q: %w", column.Name, err)
+			return fmt.Errorf("decoding column %q: %w", column.Name, err)
 		}
 		data = rest
 	}

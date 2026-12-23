@@ -1,5 +1,4 @@
 package engine
-
 import (
 	"os"
 	"testing"

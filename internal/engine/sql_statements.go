@@ -22,11 +22,12 @@ type StmtSelect struct {
 	cond  Expr   // the WHERE condition
 }
 
-// StmtCreatTable is: CREATE TABLE table (cols..., PRIMARY KEY (pkey...));
+// StmtCreatTable is: CREATE TABLE table (cols..., PRIMARY KEY (pkey...), INDEX (...)...);
 type StmtCreatTable struct {
-	table string
-	cols  []Column
-	pkey  []string // names of the primary key columns
+	table   string
+	cols    []Column
+	pkey    []string   // names of the primary key columns
+	indices [][]string // the column names of each secondary index, in order
 }
 
 // ExprAssign is one "column = expression" item of an UPDATE's SET list.
@@ -146,14 +147,24 @@ func (p *Parser) parseCreateTable(stmt *StmtCreatTable) error {
 	return p.expectSemicolon()
 }
 
-// parseCreateTableItem reads one item inside CREATE TABLE ( ... ): either
-// a column definition or the PRIMARY KEY clause.
+// parseCreateTableItem reads one item inside CREATE TABLE ( ... ): the
+// PRIMARY KEY clause, an INDEX clause, or a column definition.
 func (p *Parser) parseCreateTableItem(stmt *StmtCreatTable) error {
 	if p.tryKeyword("PRIMARY", "KEY") {
 		if len(stmt.pkey) > 0 {
 			return errors.New("a table can have only one PRIMARY KEY clause")
 		}
 		return p.parseParenthesizedList(func() error { return p.parseNameInto(&stmt.pkey) })
+	}
+
+	if p.tryKeyword("INDEX") {
+		var columns []string
+		err := p.parseParenthesizedList(func() error { return p.parseNameInto(&columns) })
+		if err != nil {
+			return err
+		}
+		stmt.indices = append(stmt.indices, columns)
+		return nil
 	}
 
 	column, err := p.parseColumnDefinition()

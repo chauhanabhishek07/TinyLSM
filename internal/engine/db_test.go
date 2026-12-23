@@ -26,7 +26,7 @@ func TestTableByPKey(t *testing.T) {
 			{Name: "src", Type: TypeStr},
 			{Name: "dst", Type: TypeStr},
 		},
-		PKey: []int{1, 2}, // (src, dst)
+		Indices: [][]int{{1, 2}}, // (src, dst)
 	}
 
 	row := Row{
@@ -175,7 +175,7 @@ func TestIterByPKey(t *testing.T) {
 			{Name: "k", Type: TypeI64},
 			{Name: "v", Type: TypeI64},
 		},
-		PKey: []int{0},
+		Indices: [][]int{{0}},
 	}
 
 	N := int64(10)
@@ -305,9 +305,29 @@ func TestTableExpr(t *testing.T) {
 	assert.Nil(t, err)
 	defer db.Close()
 
-	s := "create table t (a int64, b int64, c string, d string, primary key (d));"
+	s := `
+		create table t (
+			a int64, b int64, c string, d string,
+			index (b),
+			index (a, d),
+			primary key (d)
+		);
+	`
 	_, err = db.ExecStmt(parseStmt(t, s))
 	require.Nil(t, err)
+
+	schema, err := db.GetSchema("t")
+	require.Nil(t, err)
+	expected := Schema{
+		Table: "t",
+		Cols:  []Column{{"a", TypeI64}, {"b", TypeI64}, {"c", TypeStr}, {"d", TypeStr}},
+		Indices: [][]int{
+			{3},
+			{1, 3},
+			{0, 3},
+		},
+	}
+	assert.Equal(t, expected, schema)
 
 	s = "insert into t values (1, 2, 'a', 'b');"
 	r, err := db.ExecStmt(parseStmt(t, s))
@@ -328,4 +348,96 @@ func TestTableExpr(t *testing.T) {
 	r, err = db.ExecStmt(parseStmt(t, s))
 	require.Nil(t, err)
 	require.Equal(t, []Row{makeRow(-1, 1, "ba", "b")}, r.Values)
+}
+
+func TestTableIndices(t *testing.T) {
+	db := DB{}
+	db.KV.Options.Dirpath = "test_db"
+	defer os.RemoveAll(db.KV.Options.Dirpath)
+
+	os.RemoveAll(db.KV.Options.Dirpath)
+	err := db.Open()
+	assert.Nil(t, err)
+	defer db.Close()
+
+	s := `
+		create table t (
+			a int64, b int64,
+			index (b),
+			primary key (a)
+		);
+	`
+	_, err = db.ExecStmt(parseStmt(t, s))
+	require.Nil(t, err)
+
+	schema, err := db.GetSchema("t")
+	require.Nil(t, err)
+	expected := Schema{
+		Table: "t",
+		Cols:  []Column{{"a", TypeI64}, {"b", TypeI64}},
+		Indices: [][]int{
+			{0},
+			{1, 0},
+		},
+	}
+	assert.Equal(t, expected, schema)
+
+	s = "insert into t values (1, 2);"
+	r, err := db.ExecStmt(parseStmt(t, s))
+	require.True(t, err == nil && r.Updated == 1)
+	s = "insert into t values (2, 2);"
+	r, err = db.ExecStmt(parseStmt(t, s))
+	require.True(t, err == nil && r.Updated == 1)
+	s = "insert into t values (0, 3);"
+	r, err = db.ExecStmt(parseStmt(t, s))
+	require.True(t, err == nil && r.Updated == 1)
+	s = "insert into t values (1, 2);"
+	r, err = db.ExecStmt(parseStmt(t, s))
+	require.True(t, err == nil && r.Updated == 0)
+	// (1, 2), (2, 2), (0, 3)
+
+	s = "select a, b from t where a >= 0;"
+	r, err = db.ExecStmt(parseStmt(t, s))
+	require.Nil(t, err)
+	require.Equal(t, []Row{makeRow(0, 3), makeRow(1, 2), makeRow(2, 2)}, r.Values)
+
+	s = "select a, b from t where b > 2;"
+	r, err = db.ExecStmt(parseStmt(t, s))
+	require.Nil(t, err)
+	require.Equal(t, []Row{makeRow(0, 3)}, r.Values)
+
+	s = "select a, b from t where b >= 2;"
+	r, err = db.ExecStmt(parseStmt(t, s))
+	require.Nil(t, err)
+	require.Equal(t, []Row{makeRow(1, 2), makeRow(2, 2), makeRow(0, 3)}, r.Values)
+
+	s = "update t set b = b - a where b < 3;"
+	r, err = db.ExecStmt(parseStmt(t, s))
+	require.True(t, err == nil && r.Updated == 2)
+	// (1, 1), (2, 0), (0, 3)
+
+	s = "select a, b from t where a >= 0;"
+	r, err = db.ExecStmt(parseStmt(t, s))
+	require.Nil(t, err)
+	require.Equal(t, []Row{makeRow(0, 3), makeRow(1, 1), makeRow(2, 0)}, r.Values)
+
+	s = "select a, b from t where b < 3;"
+	r, err = db.ExecStmt(parseStmt(t, s))
+	require.Nil(t, err)
+	require.Equal(t, []Row{makeRow(1, 1), makeRow(2, 0)}, r.Values)
+
+	s = "delete from t where b >= 1;"
+	r, err = db.ExecStmt(parseStmt(t, s))
+	require.True(t, err == nil && r.Updated == 2)
+	// (2, 0)
+
+	s = "select a, b from t where a >= 0;"
+	r, err = db.ExecStmt(parseStmt(t, s))
+	require.Nil(t, err)
+	require.Equal(t, []Row{makeRow(2, 0)}, r.Values)
+
+	s = "select a, b from t where b >= 0;"
+	r, err = db.ExecStmt(parseStmt(t, s))
+	require.Nil(t, err)
+	require.Equal(t, []Row{makeRow(2, 0)}, r.Values)
 }

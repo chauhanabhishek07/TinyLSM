@@ -66,7 +66,7 @@ func TestMakeRange(t *testing.T) {
 			{Name: "b", Type: TypeStr},
 			{Name: "v", Type: TypeI64},
 		},
-		PKey: []int{0, 1}, // (a, b)
+		Indices: [][]int{{0, 1}}, // (a, b)
 	}
 	wholeTable := RangeReq{StartCmp: OP_GE, StopCmp: OP_LE}
 

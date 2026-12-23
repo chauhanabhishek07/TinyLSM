@@ -45,7 +45,7 @@ func TestEval(t *testing.T) {
 			{"c", TypeI64},
 			{"d", TypeI64},
 		},
-		PKey: []int{0},
+		Indices: [][]int{{0}},
 	}
 
 	row := makeRow("A", "B", 3, 4)

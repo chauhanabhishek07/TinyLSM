@@ -5,21 +5,23 @@ import (
 	"fmt"
 )
 
-// RangeReq describes a range over the primary key. Start and Stop can be
-// full primary keys or just a prefix of one, and need not be the same length.
+// RangeReq describes a range over an index. Start and Stop can be full
+// keys of the index or just a prefix of one, and need not be the same
+// length.
 //
 // The comparison of the start decides the direction: >= and > walk upward,
 // <= and < walk downward. The comparison of the stop must point the other
-// way. For example, "1 <= a and a < 5" is:
+// way. For example, "1 <= a and a < 5" on the primary key is:
 //
 //	RangeReq{StartCmp: OP_GE, Start: {1}, StopCmp: OP_LT, Stop: {5}}
 //
-// An empty Stop means "to the end of the table".
+// An empty Stop means "to the end of the index".
 type RangeReq struct {
 	StartCmp ExprOp // <= >= < >
 	StopCmp  ExprOp
 	Start    []Cell
 	Stop     []Cell
+	IndexNo  int // which index to scan; 0 is the primary key
 }
 
 // isDescending reports whether walking from a bound with this comparison
@@ -56,31 +58,31 @@ func validateRangeReq(schema *Schema, req *RangeReq) error {
 	if isDescending(req.StartCmp) == isDescending(req.StopCmp) {
 		return errors.New("range start and stop must point in opposite directions (for example >= with <=)")
 	}
-	if err := validateKeyCells(schema, req.Start); err != nil {
+	if err := validateKeyCells(schema, req.IndexNo, req.Start); err != nil {
 		return fmt.Errorf("range start: %w", err)
 	}
-	if err := validateKeyCells(schema, req.Stop); err != nil {
+	if err := validateKeyCells(schema, req.IndexNo, req.Stop); err != nil {
 		return fmt.Errorf("range stop: %w", err)
 	}
 	return nil
 }
 
-// Range returns an iterator over the rows inside the range, in the
-// direction given by req.StartCmp.
+// Range returns an iterator over the rows inside the range, in the order of
+// the chosen index and in the direction given by req.StartCmp.
 func (db *DB) Range(schema *Schema, req *RangeReq) (*RowIterator, error) {
 	if err := validateRangeReq(schema, req); err != nil {
 		return nil, err
 	}
 
-	startKey := EncodeKeyPrefix(schema, req.Start, padsWithPlusInfinity(req.StartCmp))
-	stopKey := EncodeKeyPrefix(schema, req.Stop, padsWithPlusInfinity(req.StopCmp))
+	startKey := EncodeKeyPrefix(schema, req.IndexNo, req.Start, padsWithPlusInfinity(req.StartCmp))
+	stopKey := EncodeKeyPrefix(schema, req.IndexNo, req.Stop, padsWithPlusInfinity(req.StopCmp))
 	descending := isDescending(req.StartCmp)
 
 	kvIter, err := db.KV.Range(startKey, stopKey, descending)
 	if err != nil {
 		return nil, err
 	}
-	return newRowIterator(schema, kvIter)
+	return newRowIterator(db, schema, req.IndexNo, kvIter)
 }
 
 // Seek returns an iterator over the rows from the first one whose primary
@@ -92,14 +94,14 @@ func (db *DB) Seek(schema *Schema, row Row) (*RowIterator, error) {
 			len(row), schema.Table, len(schema.Cols))
 	}
 
-	startCells := make([]Cell, len(schema.PKey))
-	for i, colIndex := range schema.PKey {
+	startCells := make([]Cell, len(schema.primaryKey()))
+	for i, colIndex := range schema.primaryKey() {
 		startCells[i] = row[colIndex]
 	}
 
 	return db.Range(schema, &RangeReq{
 		StartCmp: OP_GE,
-		StopCmp:  OP_LE, // no Stop cells: +infinity, the end of the table
+		StopCmp:  OP_LE, // no Stop cells: +infinity, the end of the index
 		Start:    startCells,
 	})
 }

@@ -15,7 +15,7 @@ func TestRowEncode(t *testing.T) {
 			{Name: "src", Type: TypeStr},
 			{Name: "dst", Type: TypeStr},
 		},
-		PKey: []int{2, 1}, // (dst, src)
+		Indices: [][]int{{2, 1}}, // (dst, src)
 	}
 
 	row := Row{
@@ -23,13 +23,13 @@ func TestRowEncode(t *testing.T) {
 		Cell{Type: TypeStr, Str: []byte("a")},
 		Cell{Type: TypeStr, Str: []byte("b")},
 	}
-	key := []byte{'l', 'i', 'n', 'k', 0, byte(TypeStr), 'b', 0, byte(TypeStr), 'a', 0, 0}
+	key := []byte{'l', 'i', 'n', 'k', 0, 0, byte(TypeStr), 'b', 0, byte(TypeStr), 'a', 0, 0}
 	val := []byte{123, 0, 0, 0, 0, 0, 0, 0}
-	assert.Equal(t, key, row.EncodeKey(schema))
+	assert.Equal(t, key, row.EncodeKey(schema, 0))
 	assert.Equal(t, val, row.EncodeVal(schema))
 
 	decoded := schema.NewRow()
-	err := decoded.DecodeKey(schema, key)
+	err := decoded.DecodeKey(schema, 0, key)
 	assert.Nil(t, err)
 	err = decoded.DecodeVal(schema, val)
 	assert.Nil(t, err)
@@ -54,11 +54,11 @@ func TestRowEncode(t *testing.T) {
 	}
 	keys := []string{}
 	for _, row = range rows {
-		key = row.EncodeKey(schema)
+		key = row.EncodeKey(schema, 0)
 		keys = append(keys, string(key))
 
 		decoded = schema.NewRow()
-		err = decoded.DecodeKey(schema, key)
+		err = decoded.DecodeKey(schema, 0, key)
 		assert.Nil(t, err)
 		err = decoded.DecodeVal(schema, val)
 		assert.Nil(t, err)
