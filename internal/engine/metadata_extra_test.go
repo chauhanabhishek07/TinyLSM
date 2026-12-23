@@ -35,28 +35,29 @@ func TestMetadataSurvivesALongerRecordBeingReplacedByAShorterOne(t *testing.T) {
 	dir := t.TempDir()
 	store := openMetaStore(t, dir)
 
-	require.Nil(t, store.Set(KVMetaData{Version: 1, SSTable: "sstable_with_a_much_longer_name_than_the_ones_after_it"}))
-	require.Nil(t, store.Set(KVMetaData{Version: 2, SSTable: "s2"}))
-	require.Nil(t, store.Set(KVMetaData{Version: 3, SSTable: "s3"})) // overwrites the slot with the long name
+	longList := []string{"sstable_with_a_much_longer_name_than_the_ones_after_it", "another_long_name"}
+	require.Nil(t, store.Set(KVMetaData{Version: 1, SSTables: longList}))
+	require.Nil(t, store.Set(KVMetaData{Version: 2, SSTables: []string{"s2"}}))
+	require.Nil(t, store.Set(KVMetaData{Version: 3, SSTables: []string{"s3"}})) // overwrites the slot with the long list
 
 	newest := store.slots[store.current()].FileName
 	require.Nil(t, store.Close())
 	require.Nil(t, store.Open())
-	assert.Equal(t, KVMetaData{Version: 3, SSTable: "s3"}, store.Get())
+	assert.Equal(t, KVMetaData{Version: 3, SSTables: []string{"s3"}}, store.Get())
 
 	// If the newest copy is destroyed, the previous one is complete and takes over.
 	require.Nil(t, store.Close())
 	require.Nil(t, os.WriteFile(newest, []byte("garbage"), 0o644))
 	require.Nil(t, store.Open())
-	assert.Equal(t, KVMetaData{Version: 2, SSTable: "s2"}, store.Get())
+	assert.Equal(t, KVMetaData{Version: 2, SSTables: []string{"s2"}}, store.Get())
 }
 
 func TestMetadataRejectsVersionsThatDoNotIncrease(t *testing.T) {
 	store := openMetaStore(t, t.TempDir())
 	require.Nil(t, store.Set(KVMetaData{Version: 5}))
 
-	assert.NotNil(t, store.Set(KVMetaData{Version: 5, SSTable: "x"}))
-	assert.NotNil(t, store.Set(KVMetaData{Version: 4, SSTable: "x"}))
+	assert.NotNil(t, store.Set(KVMetaData{Version: 5, SSTables: []string{"x"}}))
+	assert.NotNil(t, store.Set(KVMetaData{Version: 4, SSTables: []string{"x"}}))
 	assert.Equal(t, uint64(5), store.Get().Version)
 }
 

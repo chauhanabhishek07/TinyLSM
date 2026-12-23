@@ -63,3 +63,26 @@ func (iter NoDeletedIter) Prev() error {
 	}
 	return err
 }
+
+// NoDeletedSortedKV is a SortedKV with its deletion markers left out. It is
+// used when writing the last level of the tree, where there is nothing
+// below for a marker to hide, so markers would only waste space.
+type NoDeletedSortedKV struct {
+	SortedKV
+}
+
+func (kv NoDeletedSortedKV) Iter() (SortedKVIter, error) {
+	iter, err := kv.SortedKV.Iter()
+	if err != nil {
+		return nil, err
+	}
+	return filterDeleted(iter) // also skips a marker at the very start
+}
+
+func (kv NoDeletedSortedKV) Seek(key []byte) (SortedKVIter, error) {
+	iter, err := kv.SortedKV.Seek(key)
+	if err != nil {
+		return nil, err
+	}
+	return filterDeleted(iter)
+}

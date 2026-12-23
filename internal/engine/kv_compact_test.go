@@ -1,5 +1,6 @@
 package engine
 
+
 import (
 	"os"
 	"path/filepath"
@@ -10,13 +11,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func openKVIn(t *testing.T, dir string) *KV {
+func openKVWithOptions(t *testing.T, options KVOptions) *KV {
 	t.Helper()
 
-	kv := &KV{Options: KVOptions{Dirpath: dir}}
+	kv := &KV{Options: options}
 	require.Nil(t, kv.Open())
 	t.Cleanup(func() { kv.Close() })
 	return kv
+}
+
+func openKVIn(t *testing.T, dir string) *KV {
+	t.Helper()
+	return openKVWithOptions(t, KVOptions{Dirpath: dir})
 }
 
 // sstableFiles lists the SSTable files in a directory.
@@ -35,53 +41,110 @@ func sstableFiles(t *testing.T, dir string) []string {
 	return names
 }
 
-func TestCompactAppliesChangesAndSurvivesReopen(t *testing.T) {
-	dir := t.TempDir()
-	kv := openKVIn(t, dir)
-	for _, key := range []string{"a", "b", "c"} {
+// levelSizes lists the number of entries of each level, newest first.
+func levelSizes(kv *KV) []int {
+	var sizes []int
+	for _, file := range kv.main {
+		sizes = append(sizes, file.EstimatedSize())
+	}
+	return sizes
+}
+
+func setKeys(t *testing.T, kv *KV, keys ...string) {
+	t.Helper()
+	for _, key := range keys {
 		_, err := kv.Set([]byte(key), []byte("v"+key))
 		require.Nil(t, err)
 	}
+}
 
+func TestCompactStacksNewLevelsAndMergesSimilarOnes(t *testing.T) {
+	dir := t.TempDir()
+	kv := openKVIn(t, dir) // growth factor: 2
+
+	setKeys(t, kv, "a", "b", "c")
 	require.Nil(t, kv.Compact())
-	assert.Equal(t, []string{"sstable_1"}, sstableFiles(t, dir))
-	assert.Equal(t, 3, kv.main.EstimatedSize())
+	assert.Equal(t, []int{3}, levelSizes(kv))
 	info, err := os.Stat(kv.log.FileName)
 	require.Nil(t, err)
 	assert.Equal(t, int64(0), info.Size()) // the log was emptied
 
-	// Change things on top of the file: delete one key, add one, overwrite one.
-	_, err = kv.Del([]byte("b"))
-	require.Nil(t, err)
-	_, err = kv.Set([]byte("d"), []byte("vd"))
-	require.Nil(t, err)
-	_, err = kv.Set([]byte("a"), []byte("new"))
-	require.Nil(t, err)
-	assert.Equal(t, []string{"a", "c", "d"}, collectKeys(t, kv))
-
+	setKeys(t, kv, "d")
 	require.Nil(t, kv.Compact())
-	assert.Equal(t, []string{"sstable_2"}, sstableFiles(t, dir)) // the old file is gone
-	assert.Equal(t, 3, kv.main.EstimatedSize())                  // and b with it, for good
+	assert.Equal(t, []int{1, 3}, levelSizes(kv)) // 3 is not less than 2*1: no merge
+	assert.Equal(t, []string{"sstable_2", "sstable_1"}, kv.meta.Get().SSTables) // newest first
+
+	// [1][1][3]: the two small levels merge into [2]; 3 is less than 2*2, so
+	// that merges with the 3 as well.
+	setKeys(t, kv, "e")
+	require.Nil(t, kv.Compact())
+	assert.Equal(t, []int{5}, levelSizes(kv))
+	assert.Equal(t, []string{"sstable_5"}, sstableFiles(t, dir)) // the merged-away files are deleted
+
+	assert.Equal(t, []string{"a", "b", "c", "d", "e"}, collectKeys(t, kv))
+}
+
+func TestDeletionMarkersAreKeptUntilTheLastLevel(t *testing.T) {
+	for _, growthFactor := range []float32{2, 3} {
+		kv := openKVWithOptions(t, KVOptions{Dirpath: t.TempDir(), GrowthFactor: growthFactor})
+		setKeys(t, kv, "a", "b")
+		require.Nil(t, kv.Compact()) // [a b]
+
+		_, err := kv.Del([]byte("b"))
+		require.Nil(t, err)
+		require.Nil(t, kv.Compact())
+
+		if growthFactor == 2 {
+			// [marker for b][a b]: 2 is not less than 2*1, so the new level stays on
+			// top, and it must keep the marker to hide b in the level below.
+			assert.Equal(t, []int{1, 2}, levelSizes(kv))
+			iter, err := kv.main[0].Iter()
+			require.Nil(t, err)
+			require.True(t, iter.Valid())
+			assert.Equal(t, "b", string(iter.Key()))
+			assert.True(t, iter.Deleted())
+		} else {
+			// 2 is less than 3*1: the levels merge, the result is the last level,
+			// and the marker and the key it hides both disappear.
+			assert.Equal(t, []int{1}, levelSizes(kv))
+			iter, err := kv.main[0].Iter()
+			require.Nil(t, err)
+			require.True(t, iter.Valid())
+			assert.Equal(t, "a", string(iter.Key()))
+			assert.False(t, iter.Deleted())
+		}
+
+		_, found, err := kv.Get([]byte("b"))
+		assert.True(t, !found && err == nil)
+		_, found, err = kv.Get([]byte("a"))
+		assert.True(t, found && err == nil)
+	}
+}
+
+func TestOpenRestoresAllLevels(t *testing.T) {
+	dir := t.TempDir()
+	kv := openKVIn(t, dir)
+	setKeys(t, kv, "a", "b", "c")
+	require.Nil(t, kv.Compact())
+	setKeys(t, kv, "d")
+	require.Nil(t, kv.Compact())
+	require.Equal(t, []int{1, 3}, levelSizes(kv))
 
 	require.Nil(t, kv.Close())
 	require.Nil(t, kv.Open())
-	assert.Equal(t, []string{"a", "c", "d"}, collectKeys(t, kv))
 
-	val, found, err := kv.Get([]byte("a"))
-	assert.True(t, string(val) == "new" && found && err == nil)
-	_, found, err = kv.Get([]byte("b"))
-	assert.True(t, !found && err == nil)
+	assert.Equal(t, []int{1, 3}, levelSizes(kv))
+	assert.Equal(t, []string{"a", "b", "c", "d"}, collectKeys(t, kv))
 }
 
 // A crash after the metadata was updated but before the log was emptied
-// leaves a log whose changes are already in the file. Replaying it must
-// give the same data.
+// leaves a log whose changes are already in the top level. Replaying it
+// must give the same data.
 func TestCompactIsHarmlessIfTheCrashComesBeforeTheLogIsReset(t *testing.T) {
 	kv := openKVIn(t, t.TempDir())
-	for _, key := range []string{"a", "b", "c"} {
-		_, err := kv.Set([]byte(key), []byte("v"+key))
-		require.Nil(t, err)
-	}
+	setKeys(t, kv, "a", "b", "c")
+	require.Nil(t, kv.Compact()) // the first level holds a, b, c
+
 	_, err := kv.Del([]byte("b"))
 	require.Nil(t, err)
 	_, err = kv.Set([]byte("a"), []byte("new"))
@@ -106,8 +169,7 @@ func TestCompactIsHarmlessIfTheCrashComesBeforeTheLogIsReset(t *testing.T) {
 func TestOpenRemovesSSTablesThatNothingRefersTo(t *testing.T) {
 	dir := t.TempDir()
 	kv := openKVIn(t, dir)
-	_, err := kv.Set([]byte("a"), []byte("1"))
-	require.Nil(t, err)
+	setKeys(t, kv, "a")
 	require.Nil(t, kv.Compact())
 	require.Nil(t, kv.Close())
 
@@ -119,14 +181,13 @@ func TestOpenRemovesSSTablesThatNothingRefersTo(t *testing.T) {
 	require.Nil(t, kv.Open())
 	assert.Equal(t, []string{"sstable_1"}, sstableFiles(t, dir))
 	val, found, err := kv.Get([]byte("a"))
-	assert.True(t, string(val) == "1" && found && err == nil)
+	assert.True(t, string(val) == "va" && found && err == nil)
 }
 
 func TestOpenRefusesAMissingSSTable(t *testing.T) {
 	dir := t.TempDir()
 	kv := openKVIn(t, dir)
-	_, err := kv.Set([]byte("a"), []byte("1"))
-	require.Nil(t, err)
+	setKeys(t, kv, "a")
 	require.Nil(t, kv.Compact())
 	require.Nil(t, kv.Close())
 
@@ -140,21 +201,21 @@ func TestOpenRefusesAMissingSSTable(t *testing.T) {
 func TestFailedMetadataUpdateKeepsTheNewFileAndTheOldState(t *testing.T) {
 	dir := t.TempDir()
 	kv := openKVIn(t, dir)
-	_, err := kv.Set([]byte("a"), []byte("1"))
-	require.Nil(t, err)
+	setKeys(t, kv, "a")
 
-	// Make recording the new file name fail.
+	// Make recording the new level list fail.
 	require.Nil(t, kv.meta.slots[0].fp.Close())
 	require.Nil(t, kv.meta.slots[1].fp.Close())
 
 	assert.NotNil(t, kv.Compact())
 	assert.Equal(t, uint64(1), kv.version)
+	assert.Equal(t, 0, len(kv.main)) // the old levels are still in use
 	// The disk state is unknown, so the new file must not be deleted.
 	assert.Equal(t, []string{"sstable_1"}, sstableFiles(t, dir))
 
-	// The old state is still in use.
+	// Nothing was lost: the key is still in memory and in the log.
 	val, found, err := kv.Get([]byte("a"))
-	assert.True(t, string(val) == "1" && found && err == nil)
+	assert.True(t, string(val) == "va" && found && err == nil)
 
 	// A second attempt must not reuse the name of the file left behind.
 	assert.NotNil(t, kv.Compact())

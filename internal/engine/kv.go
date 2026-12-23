@@ -1,5 +1,6 @@
 package engine
 
+
 import (
 	"bytes"
 	"errors"
@@ -18,37 +19,62 @@ const (
 	sstablePrefix = "sstable_" // followed by the version number
 )
 
+// defaultGrowthFactor is used when KVOptions.GrowthFactor is not set to a
+// useful value.
+const defaultGrowthFactor = 2
+
 // KVOptions are the settings of a KV.
 type KVOptions struct {
 	Dirpath string // the directory that holds all the files of the database
+
+	// LSM-Tree parameters.
+
+	// LogShreshold is the number of keys in the log at which Compact turns
+	// the log into an SSTable. (The name is spelled as in the course's tests.)
+	LogShreshold int
+
+	// GrowthFactor is how many times bigger each level of the tree must be
+	// than the level above it. A value of 1 or less cannot keep the number of
+	// levels small, so it means 2. A bigger factor gives fewer levels but
+	// more merging.
+	GrowthFactor float32
 }
 
-// KV is a sorted key-value store with two levels and a log:
+func (options KVOptions) growthFactor() float32 {
+	if options.GrowthFactor <= 1 {
+		return defaultGrowthFactor
+	}
+	return options.GrowthFactor
+}
+
+// KV is a sorted key-value store, an LSM-Tree:
 //
 //	log   every change is appended here first, so nothing is lost in a crash
 //	mem   the newest changes, in memory (the "MemTable"), including deletions
-//	main  an SSTable file with the older data
+//	main  SSTable levels, from the newest and smallest to the oldest and biggest
 //
-// A key can exist in both levels, and then mem wins. Reads look at both
-// levels through a merged iterator. Compact moves everything into a new
-// main file, and the metadata store records which file is the current one.
+// A key can exist in several levels, and then the newest one wins. Reads
+// look at all levels through a merged iterator. Compact turns the log into
+// a new level and merges levels that are too close in size, so that the
+// number of levels stays small. The metadata store records the list of
+// level files, so that switching to a new list is atomic.
 type KV struct {
 	Options KVOptions
 	meta    KVMetaStore
 	log     Log
 	mem     SortedArray
-	main    SortedFile
+	main    []*SortedFile
 	version uint64 // the version of the last SSTable that was created
-
-	opened multiCloser // what Open has opened, so Close (and a failed Open) can close it
 }
 
 // Open opens the database in Options.Dirpath, creating the directory and
 // the files if necessary. If it fails, nothing stays open.
 func (kv *KV) Open() (err error) {
+	var opened multiCloser
 	defer func() {
 		if err != nil {
-			_ = kv.Close() // undo whatever was opened
+			_ = opened.Close() // undo whatever was opened
+			kv.main = nil
 		}
 	}()
 
@@ -60,31 +86,33 @@ func (kv *KV) Open() (err error) {
 	kv.meta.slots[1].FileName = filepath.Join(dir, metaFileName1)
 	kv.log.FileName = filepath.Join(dir, logFileName)
 
-	// The metadata says which SSTable is the main one.
+	// The metadata says which SSTables make up the levels.
 	if err = kv.meta.Open(); err != nil {
 		return err
 	}
-	kv.opened = append(kv.opened, &kv.meta)
+	opened = append(opened, &kv.meta)
 
 	state := kv.meta.Get()
 	kv.version = state.Version
-	kv.main = SortedFile{} // no file yet: an empty level
-	if state.SSTable != "" {
-		path := filepath.Join(dir, state.SSTable)
+	kv.main = nil
+	for _, name := range state.SSTables {
+		path := filepath.Join(dir, name)
 		if _, statErr := os.Stat(path); statErr != nil {
-			return fmt.Errorf("the metadata refers to SSTable %q, which cannot be found: %w", state.SSTable, statErr)
+			return fmt.Errorf("the metadata refers to SSTable %q, which cannot be found: %w", name, statErr)
 		}
-		kv.main.FileName = path
+
+		file := &SortedFile{FileName: path}
+		if err = file.Open(); err != nil {
+			return err
+		}
+		opened = append(opened, file)
+		kv.main = append(kv.main, file)
 	}
-	if err = kv.main.Open(); err != nil {
-		return err
-	}
-	kv.opened = append(kv.opened, &kv.main)
 
 	if err = kv.log.Open(); err != nil {
 		return err
 	}
-	kv.opened = append(kv.opened, &kv.log)
+	opened = append(opened, &kv.log)
 
 	if err = kv.replayLog(); err != nil {
 		return err
@@ -95,7 +123,14 @@ func (kv *KV) Open() (err error) {
 
 // Close closes everything that Open opened. Closing twice does no harm.
 func (kv *KV) Close() error {
-	return kv.opened.Close()
+	errs := []error{kv.log.Close()}
+	for _, file := range kv.main {
+		errs = append(errs, file.Close())
+	}
+	errs = append(errs, kv.meta.Close())
+
+	kv.main = nil
+	return errors.Join(errs...)
 }
 
 // removeUnusedSSTables deletes the SSTable files that the metadata does not
@@ -107,10 +142,13 @@ func (kv *KV) removeUnusedSSTables() {
 		return
 	}
 
-	current := kv.meta.Get().SSTable
+	inUse := map[string]bool{}
+	for _, name := range kv.meta.Get().SSTables {
+		inUse[name] = true
+	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if strings.HasPrefix(name, sstablePrefix) && name != current {
+		if strings.HasPrefix(name, sstablePrefix) && !inUse[name] {
 			_ = os.Remove(filepath.Join(kv.Options.Dirpath, name))
 		}
 	}
@@ -118,7 +156,7 @@ func (kv *KV) removeUnusedSSTables() {
 
 // replayLog rebuilds mem from the log. Only the newest entry of each key
 // matters, and a deletion is kept as a marker because the key may still
-// exist in the main file.
+// exist in an SSTable.
 func (kv *KV) replayLog() error {
 	var entries []Entry
 	for {
@@ -156,11 +194,15 @@ func newestEntries(entries []Entry) SortedArray {
 }
 
 // Seek returns an iterator at the first key that is greater than or equal
-// to key, over both levels and without deleted keys. The iterator must not
+// to key, over all levels and without deleted keys. The iterator must not
 // be used after the KV has been changed.
 func (kv *KV) Seek(key []byte) (SortedKVIter, error) {
-	merged := MergedSortedKV{&kv.mem, &kv.main} // mem first: it has priority
-	iter, err := merged.Seek(key)
+	levels := MergedSortedKV{&kv.mem} // the newest data comes first and wins
+	for _, file := range kv.main {
+		levels = append(levels, file)
+	}
+
+	iter, err := levels.Seek(key)
 	if err != nil {
 		return nil, err
 	}
@@ -187,7 +229,7 @@ func (kv *KV) Set(key []byte, val []byte) (updated bool, err error) {
 
 // SetEx stores val under key if mode allows it. It returns true only if
 // the stored data actually changed. Whether the key exists, and what it
-// holds, is decided from both levels.
+// holds, is decided from all levels.
 func (kv *KV) SetEx(key []byte, val []byte, mode UpdateMode) (updated bool, err error) {
 	current, keyExists, err := kv.Get(key)
 	if err != nil {
@@ -226,49 +268,143 @@ func (kv *KV) Del(key []byte) (deleted bool, err error) {
 	return true, nil
 }
 
-// Compact merges mem into a new main file, switches to it, and empties mem
-// and the log.
+// ---- compaction ----
+
+// Compact keeps the tree in shape:
 //
-//  1. Merge mem and main into a new file with a name that was never used.
-//     Nothing existing is touched, so a crash here loses nothing.
-//  2. Record the new file name in the metadata store. This is the atomic
-//     switch: after a crash the database uses the old file or the new one.
-//  3. Close and delete the old file, and clear mem and the log. A crash
-//     before the log is cleared is harmless: the log is replayed on top of
-//     a main file that already holds those changes, which gives the same
-//     result.
+//  1. If the log holds at least Options.LogShreshold keys, it is turned
+//     into a new SSTable on top of the others (compactLog).
+//  2. Neighbouring levels that are too close in size are merged into one
+//     (compactSSTable), from the top, until none are.
 //
-// If step 2 fails, the state of the disk is unknown: it may already point
-// to the new file. So the KV keeps using the old file in memory, and the
-// new file is NOT deleted (the next Open cleans up whatever is unused).
+// Nothing calls it automatically yet: a single merge can take long, and
+// doing it in the background needs concurrency.
 //
 // Iterators obtained before Compact must not be used afterwards.
 func (kv *KV) Compact() error {
-	// The version also grows when this attempt fails, so that a file name is
-	// never used twice, even if a failed attempt left its file behind.
-	kv.version++
-	fileName := fmt.Sprintf("%s%d", sstablePrefix, kv.version)
-	newMain := SortedFile{FileName: filepath.Join(kv.Options.Dirpath, fileName)}
+	size := kv.mem.EstimatedSize()
+	if size > 0 && size >= kv.Options.LogShreshold {
+		if err := kv.compactLog(); err != nil {
+			return err
+		}
+	}
 
-	// 1. Merge into a new file.
-	if err := newMain.CreateFromSorted(MergedSortedKV{&kv.mem, &kv.main}); err != nil {
+	for level := 0; level < len(kv.main)-1; {
+		if !kv.shouldMerge(level) {
+			level++
+			continue
+		}
+		if err := kv.compactSSTable(level); err != nil {
+			return err
+		}
+		// The merged level is a different size now: check the one above it again.
+		if level > 0 {
+			level--
+		}
+	}
+	return nil
+}
+
+// shouldMerge reports whether a level is too close in size to the level
+// below it. The lower level must have at least GrowthFactor times as many
+// keys as the upper one, otherwise the two are merged.
+func (kv *KV) shouldMerge(level int) bool {
+	upper := float32(kv.main[level].EstimatedSize())
+	lower := float32(kv.main[level+1].EstimatedSize())
+	return lower < kv.Options.growthFactor()*upper
+}
+
+// compactLog turns mem into a new SSTable on top of the existing levels,
+// and empties mem and the log.
+//
+// If a crash comes after the new level has been recorded but before the log
+// is emptied, the log is replayed on top of a level that already holds
+// those changes, which gives the same result.
+func (kv *KV) compactLog() error {
+	var source SortedKV = &kv.mem
+	if len(kv.main) == 0 {
+		// The new SSTable is the last level: nothing below it needs to be hidden.
+		source = NoDeletedSortedKV{source}
+	}
+
+	newFile, err := kv.createSSTable(source)
+	if err != nil {
 		return err
 	}
 
-	// 2. Switch to the new file.
-	if err := kv.meta.Set(KVMetaData{Version: kv.version, SSTable: fileName}); err != nil {
-		_ = newMain.Close()
+	levels := slices.Insert(slices.Clone(kv.main), 0, newFile)
+	if err := kv.commitLevels(levels); err != nil {
+		_ = newFile.Close() // the file stays on disk: see commitLevels
 		return err
 	}
-
-	// 3. Use the new file, and clean up.
-	oldFileName := kv.main.FileName
-	closeErr := kv.main.Close()
-	kv.main = newMain // the closer list points at the kv.main field, so it stays valid
-	if oldFileName != "" {
-		_ = os.Remove(oldFileName) // if this fails, the next Open removes it
-	}
+	kv.main = levels
 
 	kv.mem.Clear()
-	return errors.Join(closeErr, kv.log.Truncate())
+	return kv.log.Truncate()
+}
+
+// compactSSTable merges the level and the one below it into a single level.
+//
+// The newer level wins on duplicate keys. If the lower level is the last
+// one, deletion markers are dropped, since there is nothing below them.
+func (kv *KV) compactSSTable(level int) error {
+	upper, lower := kv.main[level], kv.main[level+1]
+
+	var source SortedKV = MergedSortedKV{upper, lower}
+	if level+2 == len(kv.main) {
+		source = NoDeletedSortedKV{source}
+	}
+
+	merged, err := kv.createSSTable(source)
+	if err != nil {
+		return err
+	}
+
+	levels := slices.Replace(slices.Clone(kv.main), level, level+2, merged)
+	if err := kv.commitLevels(levels); err != nil {
+		_ = merged.Close()
+		return err
+	}
+	kv.main = levels
+
+	// The two merged files are no longer referenced: close and delete them.
+	// If a delete fails, the next Open removes the file.
+	for _, old := range []*SortedFile{upper, lower} {
+		fileName := old.FileName
+		_ = old.Close()
+		_ = os.Remove(fileName)
+	}
+	return nil
+}
+
+// createSSTable writes the entries of source to a new SSTable with a file
+// name that has never been used, and returns it, open.
+//
+// The version grows even if writing fails, so that a name is never used
+// twice, even if a failed attempt left its file behind.
+func (kv *KV) createSSTable(source SortedKV) (*SortedFile, error) {
+	kv.version++
+	fileName := fmt.Sprintf("%s%d", sstablePrefix, kv.version)
+
+	file := &SortedFile{FileName: filepath.Join(kv.Options.Dirpath, fileName)}
+	if err := file.CreateFromSorted(source); err != nil {
+		return nil, err
+	}
+	return file, nil
+}
+
+// commitLevels records a new list of levels in the metadata store. This is
+// the atomic switch: after a crash the database uses the old list or the
+// new one.
+//
+// If it fails, the state of the disk is unknown: it may already point to the
+// new list. So the caller keeps using the old levels in memory, and must NOT
+// delete the new file, because the disk may now refer to it. The next Open
+// removes whatever is not in use.
+func (kv *KV) commitLevels(levels []*SortedFile) error {
+	names := make([]string, len(levels))
+	for i, file := range levels {
+		names[i] = filepath.Base(file.FileName)
+	}
+	return kv.meta.Set(KVMetaData{Version: kv.version, SSTables: names})
 }

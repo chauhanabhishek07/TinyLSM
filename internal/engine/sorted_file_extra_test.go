@@ -104,9 +104,11 @@ func TestSortedFileRejectsBadSources(t *testing.T) {
 	}
 }
 
-func TestSortedFileDropsDeletedKeysAndAllowsAnOverestimate(t *testing.T) {
+func TestSortedFileKeepsDeletionMarkersAndAllowsAnOverestimate(t *testing.T) {
 	path := ".test_sorted_file_deleted"
+	droppedPath := ".test_sorted_file_dropped"
 	defer os.Remove(path)
+	defer os.Remove(droppedPath)
 
 	source := &sourceWithEstimate{
 		SortedArray: SortedArray{
@@ -114,27 +116,44 @@ func TestSortedFileDropsDeletedKeysAndAllowsAnOverestimate(t *testing.T) {
 			vals:    [][]byte{[]byte("1"), nil, []byte("3")},
 			deleted: []bool{false, true, false},
 		},
-		estimate: 10, // room for 10 offsets is reserved, only 2 are used
+		estimate: 10, // room for 10 offsets is reserved, only 3 are used
 	}
 
+	type entry struct {
+		key     string
+		deleted bool
+	}
+	entriesOf := func(fileName string) []entry {
+		file := SortedFile{FileName: fileName}
+		require.Nil(t, file.Open())
+		defer file.Close()
+
+		var entries []entry
+		iter, err := file.Iter()
+		for ; err == nil && iter.Valid(); err = iter.Next() {
+			entries = append(entries, entry{string(iter.Key()), iter.Deleted()})
+		}
+		require.Nil(t, err)
+		return entries
+	}
+
+	// By default the deletion marker is written to the file ...
 	created := SortedFile{FileName: path}
 	require.Nil(t, created.CreateFromSorted(source))
-	assert.Equal(t, 2, created.EstimatedSize())
+	assert.Equal(t, 3, created.EstimatedSize())
 	require.Nil(t, created.Close())
+	assert.Equal(t,
+		[]entry{{"a", false}, {"b", true}, {"c", false}},
+		entriesOf(path))
 
-	file := SortedFile{FileName: path}
-	require.Nil(t, file.Open())
-	defer file.Close()
-	assert.Equal(t, 2, file.EstimatedSize())
-
-	var keys []string
-	iter, err := file.Iter()
-	for ; err == nil && iter.Valid(); err = iter.Next() {
-		assert.False(t, iter.Deleted())
-		keys = append(keys, string(iter.Key()))
-	}
-	require.Nil(t, err)
-	assert.Equal(t, []string{"a", "c"}, keys)
+	// ... and it is left out when the source is wrapped for the last level.
+	dropped := SortedFile{FileName: droppedPath}
+	require.Nil(t, dropped.CreateFromSorted(NoDeletedSortedKV{source}))
+	assert.Equal(t, 2, dropped.EstimatedSize())
+	require.Nil(t, dropped.Close())
+	assert.Equal(t,
+		[]entry{{"a", false}, {"c", false}},
+		entriesOf(droppedPath))
 }
 
 func TestSortedFileDetectsCorruption(t *testing.T) {

@@ -9,12 +9,9 @@ import (
 	"io"
 	"os"
 )
-
-// KVMetaData is what the database must remember to find its data again
-// after a restart.
 type KVMetaData struct {
-	Version uint64 // grows with every change; the larger version is the current one
-	SSTable string // file name of the main SSTable; empty if there is none yet
+	Version  uint64   // grows with every change; the larger version is the current one
+	SSTables []string // file names of the SSTable levels, from the newest (smallest) to the oldest (biggest)
 }
 
 // KVMetaStore keeps a KVMetaData safe across crashes by double buffering:

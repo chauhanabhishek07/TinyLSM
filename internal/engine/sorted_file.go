@@ -15,7 +15,7 @@ import (
 
 // SortedFile is an SSTable: a file of sorted key-value pairs that supports
 // lookups and iteration without being loaded into memory. It is written
-// once and never modified. It holds only live keys, never deletions.
+// once and never modified.
 //
 // File layout (all numbers are little-endian):
 //
@@ -23,7 +23,10 @@ import (
 //
 // where each KV is
 //
-//	| key length (4) | value length (4) | key | value |
+//	| key length (4) | value length (4) | deleted (1) | key | value |
+//
+// An entry whose deleted flag is set is a deletion marker. It has no value,
+// and it hides the key in the SSTables below this one.
 //
 // The offset array lets entry i be found directly, which makes binary
 // search possible on the file itself. The gap exists because space for the
@@ -47,7 +50,7 @@ var (
 const (
 	keyCountSize    = 8 // the number of keys, at the start of the file
 	offsetSize      = 8 // one element of the offset array
-	entryHeaderSize = 8 // key length (4) + value length (4)
+	entryHeaderSize = 9 // key length (4) + value length (4) + deleted flag (1)
 )
 
 var errCorruptedFile = errors.New("corrupted file")
@@ -60,15 +63,16 @@ func dataStart(nkeys int) int64 {
 
 // ---- building ----
 
-// CreateFromSorted writes the live entries of source to a new file and
-// leaves the file open for reading. Deleted entries are dropped, since this
-// file is the lowest level and there is nothing below for them to hide.
-// source.EstimatedSize() must not be smaller than the number of live
-// entries.
+// CreateFromSorted writes the entries of source to a new file and leaves
+// the file open for reading. Deletion markers are written too, because the
+// levels above the last one need them. To leave them out, as the last level
+// should, wrap the source in NoDeletedSortedKV.
+// source.EstimatedSize() must not be smaller than the number of entries
+// written.
 //
 // It overwrites any file that already has this name, and it does so in
-// place, which is not atomic. To replace a file that is in use, create the
-// new one under another name and rename it over the old one.
+// place, which is not atomic. It is meant for a new file under a name that
+// has never been used.
 func (file *SortedFile) CreateFromSorted(source SortedKV) error {
 	fp, err := os.OpenFile(file.FileName, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
@@ -99,10 +103,7 @@ func writeSortedFile(fp *os.File, source SortedKV) (count int, size int64, err e
 
 	iter, err := source.Iter()
 	for ; err == nil && iter.Valid(); err = iter.Next() {
-		if iter.Deleted() {
-			continue
-		}
-		if addErr := writer.add(iter.Key(), iter.Val()); addErr != nil {
+		if addErr := writer.add(iter.Key(), iter.Val(), iter.Deleted()); addErr != nil {
 			return 0, 0, addErr
 		}
 	}
@@ -139,19 +140,22 @@ func newSortedFileWriter(target io.WriterAt, estimatedSize int) *sortedFileWrite
 	}
 }
 
-// add appends one key-value pair. Keys must come in strictly ascending order.
-func (w *sortedFileWriter) add(key, val []byte) error {
+// add appends one entry. Keys must come in strictly ascending order.
+func (w *sortedFileWriter) add(key, val []byte, deleted bool) error {
 	if w.count == w.capacity {
 		return fmt.Errorf("the source has more entries than its estimated size of %d", w.capacity)
 	}
 	if w.count > 0 && bytes.Compare(w.previousKey, key) >= 0 {
 		return errors.New("keys must be in strictly ascending order")
 	}
+	if deleted {
+		val = nil // a deletion marker has no value
+	}
 	if uint64(len(key)) > math.MaxUint32 || uint64(len(val)) > math.MaxUint32 {
 		return errors.New("a key or value is too large for the file format")
 	}
 
-	// Record where this KV starts, then write the KV itself.
+	// Record where this entry starts, then write the entry itself.
 	if err := writeUint64(w.offsets, uint64(w.nextOffset)); err != nil {
 		return err
 	}
@@ -159,6 +163,9 @@ func (w *sortedFileWriter) add(key, val []byte) error {
 	var header [entryHeaderSize]byte
 	binary.LittleEndian.PutUint32(header[0:4], uint32(len(key)))
 	binary.LittleEndian.PutUint32(header[4:8], uint32(len(val)))
+	if deleted {
+		header[8] = 1
+	}
 	for _, part := range [][]byte{header[:], key, val} {
 		if _, err := w.entries.Write(part); err != nil {
 			return err
@@ -266,7 +273,7 @@ func readSortedFileHeader(fp *os.File) (nkeys int, size int64, err error) {
 }
 
 // Close closes the file. The SortedFile is empty afterwards, until it is
-// opened again.
+// opened again. Closing twice does no harm.
 func (file *SortedFile) Close() error {
 	file.nkeys, file.size = 0, 0
 	if file.fp == nil {
@@ -277,56 +284,60 @@ func (file *SortedFile) Close() error {
 	return err
 }
 
-// EstimatedSize returns the number of keys in the file, which is exact.
+// EstimatedSize returns the number of entries in the file, deletion markers
+// included. For a file it is exact.
 func (file *SortedFile) EstimatedSize() int {
 	return file.nkeys
 }
 
-// index reads the key-value pair at position pos (0-based).
-func (file *SortedFile) index(pos int) (key []byte, val []byte, err error) {
+// index reads the entry at position pos (0-based).
+func (file *SortedFile) index(pos int) (key, val []byte, deleted bool, err error) {
 	ensure(0 <= pos && pos < file.nkeys, "position %d is outside the file's %d keys", pos, file.nkeys)
 
 	var offsetBytes [offsetSize]byte
 	if _, err := file.fp.ReadAt(offsetBytes[:], keyCountSize+offsetSize*int64(pos)); err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	offset := binary.LittleEndian.Uint64(offsetBytes[:])
 
 	// An entry must lie after the offset array and have room for its header.
 	size := uint64(file.size)
 	if offset < uint64(dataStart(file.nkeys)) || offset > size || size-offset < entryHeaderSize {
-		return nil, nil, errCorruptedFile
+		return nil, nil, false, errCorruptedFile
 	}
 	return file.readEntry(int64(offset))
 }
 
-// readEntry reads the key-value pair that starts at offset.
-func (file *SortedFile) readEntry(offset int64) (key []byte, val []byte, err error) {
+// readEntry reads the entry that starts at offset.
+func (file *SortedFile) readEntry(offset int64) (key, val []byte, deleted bool, err error) {
 	var header [entryHeaderSize]byte
 	if _, err := file.fp.ReadAt(header[:], offset); err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	keyLength := uint64(binary.LittleEndian.Uint32(header[0:4]))
 	valLength := uint64(binary.LittleEndian.Uint32(header[4:8]))
+	if header[8] > 1 {
+		return nil, nil, false, errCorruptedFile // the flag is 0 or 1
+	}
 
 	// Check the lengths against the file size before allocating memory for them.
 	bytesLeft := uint64(file.size - offset - entryHeaderSize)
 	if keyLength+valLength > bytesLeft {
-		return nil, nil, errCorruptedFile
+		return nil, nil, false, errCorruptedFile
 	}
 
 	data := make([]byte, keyLength+valLength)
 	if _, err := file.fp.ReadAt(data, offset+entryHeaderSize); err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	// The three-index slice limits the key's capacity, so appending to the
 	// key cannot overwrite the start of the value.
-	return data[:keyLength:keyLength], data[keyLength:], nil
+	return data[:keyLength:keyLength], data[keyLength:], header[8] == 1, nil
 }
 
 // keyAt reads only the key at a position, for the binary search.
 func (file *SortedFile) keyAt(pos int) ([]byte, error) {
-	key, _, err := file.index(pos)
+	key, _, _, err := file.index(pos)
 	return key, err
 }
 
@@ -337,10 +348,11 @@ func (file *SortedFile) keyAt(pos int) ([]byte, error) {
 // keys, and it can step back from them into range. Moving reads from disk,
 // so it can fail, and the entry is read right after the move.
 type SortedFileIter struct {
-	file *SortedFile
-	pos  int
-	key  []byte
-	val  []byte
+	file    *SortedFile
+	pos     int
+	key     []byte
+	val     []byte
+	deleted bool
 }
 
 // Iter returns an iterator at the first key.
@@ -368,16 +380,16 @@ func (file *SortedFile) iteratorAt(pos int) (SortedKVIter, error) {
 
 // load reads the entry at the current position into the iterator.
 func (iter *SortedFileIter) load() error {
-	iter.key, iter.val = nil, nil
+	iter.key, iter.val, iter.deleted = nil, nil, false
 	if !iter.Valid() {
 		return nil
 	}
 
-	key, val, err := iter.file.index(iter.pos)
+	key, val, deleted, err := iter.file.index(iter.pos)
 	if err != nil {
 		return err
 	}
-	iter.key, iter.val = key, val
+	iter.key, iter.val, iter.deleted = key, val, deleted
 	return nil
 }
 
@@ -395,10 +407,10 @@ func (iter *SortedFileIter) Val() []byte {
 	return iter.val
 }
 
-// Deleted is always false: an SSTable holds live keys only.
+// Deleted reports whether the current entry is a deletion marker.
 func (iter *SortedFileIter) Deleted() bool {
 	ensure(iter.Valid(), "Deleted called on an iterator that is out of range")
-	return false
+	return iter.deleted
 }
 
 // Next moves to the next (larger) key.
