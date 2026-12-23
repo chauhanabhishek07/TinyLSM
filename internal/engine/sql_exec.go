@@ -8,25 +8,54 @@ import (
 
 // SQLResult is what running a statement returns.
 type SQLResult struct {
-	Updated int      // rows changed by INSERT, UPDATE or DELETE (0 or 1 for now)
+	Updated int      // rows changed by INSERT, UPDATE or DELETE
 	Header  []string // column names of a SELECT result
 	Values  []Row    // rows of a SELECT result
 }
 
-// ExecStmt runs a statement produced by Parser.parseStmt.
-func (db *DB) ExecStmt(stmt any) (result SQLResult, err error) {
+// ExecStmt runs a statement produced by Parser.parseStmt as a transaction
+// of its own. If it fails, none of its changes remain.
+func (db *DB) ExecStmt(stmt any) (SQLResult, error) {
+	tx := db.NewTX()
+	result, err := tx.execStmt(stmt)
+	return finishStatement(tx, result, err)
+}
+
+// ExecStmt runs a statement inside the transaction. The statement is
+// atomic: if it fails, none of its changes remain, but the changes of the
+// earlier statements of the transaction are kept.
+func (tx *DBTX) ExecStmt(stmt any) (SQLResult, error) {
+	inner := tx.NewTX()
+	result, err := inner.execStmt(stmt)
+	return finishStatement(inner, result, err)
+}
+
+// finishStatement commits the transaction of a statement if it worked, and
+// aborts it if not. A failed statement has no result.
+func finishStatement(tx *DBTX, result SQLResult, err error) (SQLResult, error) {
+	if err != nil {
+		tx.Abort()
+		return SQLResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return SQLResult{}, err
+	}
+	return result, nil
+}
+
+func (tx *DBTX) execStmt(stmt any) (result SQLResult, err error) {
 	switch stmt := stmt.(type) {
 	case *StmtCreatTable:
-		err = db.execCreateTable(stmt)
+		err = tx.execCreateTable(stmt)
 	case *StmtSelect:
 		result.Header = columnHeaders(stmt.cols)
-		result.Values, err = db.execSelect(stmt)
+		result.Values, err = tx.execSelect(stmt)
 	case *StmtInsert:
-		result.Updated, err = db.execInsert(stmt)
+		result.Updated, err = tx.execInsert(stmt)
 	case *StmtUpdate:
-		result.Updated, err = db.execUpdate(stmt)
+		result.Updated, err = tx.execUpdate(stmt)
 	case *StmtDelete:
-		result.Updated, err = db.execDelete(stmt)
+		result.Updated, err = tx.execDelete(stmt)
 	default:
 		err = fmt.Errorf("cannot execute a statement of type %T", stmt)
 	}
@@ -35,16 +64,16 @@ func (db *DB) ExecStmt(stmt any) (result SQLResult, err error) {
 
 // ---- the statements ----
 
-func (db *DB) execCreateTable(stmt *StmtCreatTable) error {
+func (tx *DBTX) execCreateTable(stmt *StmtCreatTable) error {
 	schema, err := schemaFromStmt(stmt)
 	if err != nil {
 		return err
 	}
-	return db.createTable(schema)
+	return tx.createTable(schema)
 }
 
-func (db *DB) execInsert(stmt *StmtInsert) (int, error) {
-	schema, err := db.GetSchema(stmt.table)
+func (tx *DBTX) execInsert(stmt *StmtInsert) (int, error) {
+	schema, err := tx.GetSchema(stmt.table)
 	if err != nil {
 		return 0, err
 	}
@@ -52,7 +81,7 @@ func (db *DB) execInsert(stmt *StmtInsert) (int, error) {
 		return 0, err
 	}
 
-	inserted, err := db.Insert(&schema, stmt.value)
+	inserted, err := tx.insertRow(&schema, stmt.value)
 	if err != nil {
 		return 0, err
 	}
@@ -60,22 +89,23 @@ func (db *DB) execInsert(stmt *StmtInsert) (int, error) {
 }
 
 // execCond starts a scan over the part of the table that can match cond.
-func (db *DB) execCond(schema *Schema, cond Expr) (*RowIterator, error) {
-	return db.Range(schema, makeRange(schema, cond))
+func (tx *DBTX) execCond(schema *Schema, cond Expr) (*RowIterator, error) {
+	return tx.Range(schema, makeRange(schema, cond))
 }
 
-// findRows returns every row that satisfies cond, in primary key order. The
-// range from makeRange decides which rows are visited, and each visited row
-// is then checked against the complete condition.
+// findRows returns every row that satisfies cond, in the order of the index
+// that was used to find them. The range from makeRange decides which rows are
+// visited, and each visited row is then checked against the complete
+// condition.
 //
 // The rows are collected before the caller changes anything, because
 // changing the KV while an iterator is open is not safe.
-func (db *DB) findRows(schema *Schema, cond Expr) ([]Row, error) {
+func (tx *DBTX) findRows(schema *Schema, cond Expr) ([]Row, error) {
 	if err := checkExprColumns(schema, cond); err != nil {
 		return nil, err
 	}
 
-	iter, err := db.execCond(schema, cond)
+	iter, err := tx.execCond(schema, cond)
 	if err != nil {
 		return nil, err
 	}
@@ -111,8 +141,8 @@ func rowMatches(schema *Schema, row Row, cond Expr) (bool, error) {
 }
 
 // execSelect computes the requested expressions for every matching row.
-func (db *DB) execSelect(stmt *StmtSelect) ([]Row, error) {
-	schema, err := db.GetSchema(stmt.table)
+func (tx *DBTX) execSelect(stmt *StmtSelect) ([]Row, error) {
+	schema, err := tx.GetSchema(stmt.table)
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +152,7 @@ func (db *DB) execSelect(stmt *StmtSelect) ([]Row, error) {
 		}
 	}
 
-	rows, err := db.findRows(&schema, stmt.cond)
+	rows, err := tx.findRows(&schema, stmt.cond)
 	if err != nil {
 		return nil, err
 	}
@@ -143,10 +173,9 @@ func (db *DB) execSelect(stmt *StmtSelect) ([]Row, error) {
 }
 
 // execUpdate changes the non-key columns named in SET in every matching
-// row. All new rows are computed before any is written, so an error while
-// computing (such as a division by zero) leaves the table unchanged.
-func (db *DB) execUpdate(stmt *StmtUpdate) (int, error) {
-	schema, err := db.GetSchema(stmt.table)
+// row. All new rows are computed before any is written.
+func (tx *DBTX) execUpdate(stmt *StmtUpdate) (int, error) {
+	schema, err := tx.GetSchema(stmt.table)
 	if err != nil {
 		return 0, err
 	}
@@ -156,7 +185,7 @@ func (db *DB) execUpdate(stmt *StmtUpdate) (int, error) {
 		return 0, err
 	}
 
-	rows, err := db.findRows(&schema, stmt.cond)
+	rows, err := tx.findRows(&schema, stmt.cond)
 	if err != nil {
 		return 0, err
 	}
@@ -171,7 +200,7 @@ func (db *DB) execUpdate(stmt *StmtUpdate) (int, error) {
 
 	count := 0
 	for _, newRow := range newRows {
-		updated, err := db.Update(&schema, newRow)
+		updated, err := tx.updateRow(&schema, newRow)
 		if err != nil {
 			return count, err
 		}
@@ -202,20 +231,20 @@ func computeUpdatedRow(schema *Schema, row Row, assignments []cellAssignment) (R
 }
 
 // execDelete removes every matching row.
-func (db *DB) execDelete(stmt *StmtDelete) (int, error) {
-	schema, err := db.GetSchema(stmt.table)
+func (tx *DBTX) execDelete(stmt *StmtDelete) (int, error) {
+	schema, err := tx.GetSchema(stmt.table)
 	if err != nil {
 		return 0, err
 	}
 
-	rows, err := db.findRows(&schema, stmt.cond)
+	rows, err := tx.findRows(&schema, stmt.cond)
 	if err != nil {
 		return 0, err
 	}
 
 	count := 0
 	for _, row := range rows {
-		deleted, err := db.Delete(&schema, row)
+		deleted, err := tx.deleteRow(&schema, row)
 		if err != nil {
 			return count, err
 		}
@@ -223,6 +252,8 @@ func (db *DB) execDelete(stmt *StmtDelete) (int, error) {
 	}
 	return count, nil
 }
+
+// ---- helpers ----
 
 // schemaFromStmt checks a CREATE TABLE statement and turns it into a Schema.
 // The primary key becomes Indices[0], and the secondary indexes follow in
@@ -317,46 +348,6 @@ func findColumnIndexes(columns []Column, names []string) ([]int, error) {
 	return indexes, nil
 }
 
-// buildPrimaryKeyRow turns the WHERE conditions into a row whose primary
-// key cells are filled in and whose other cells are empty. The conditions
-// must name exactly the primary key columns, in any order.
-func buildPrimaryKeyRow(schema *Schema, conditions []NamedCell) (Row, error) {
-	primaryKey := schema.primaryKey() // the column positions of Indices[0]
-
-	if len(conditions) != len(primaryKey) {
-		return nil, fmt.Errorf("WHERE must name exactly the %d primary key column(s) of table %q",
-			len(primaryKey), schema.Table)
-	}
-
-	row := schema.NewRow()
-	for _, colIndex := range primaryKey {
-		column := schema.Cols[colIndex]
-
-		conditionIndex := slices.IndexFunc(conditions, func(condition NamedCell) bool {
-			return condition.column == column.Name
-		})
-		if conditionIndex < 0 {
-			return nil, fmt.Errorf("WHERE is missing primary key column %q", column.Name)
-		}
-
-		value := conditions[conditionIndex].value
-		if value.Type != column.Type {
-			return nil, fmt.Errorf("value for primary key column %q has the wrong type", column.Name)
-		}
-		row[colIndex] = value
-	}
-	return row, nil
-}
-
-// pickCells returns the cells at the given positions, in that order.
-func pickCells(row Row, indexes []int) Row {
-	picked := make(Row, 0, len(indexes))
-	for _, index := range indexes {
-		picked = append(picked, row[index])
-	}
-	return picked
-}
-
 // checkValuesMatchSchema verifies INSERT values: one per column, same types.
 func checkValuesMatchSchema(schema *Schema, values []Cell) error {
 	if len(values) != len(schema.Cols) {
@@ -420,6 +411,7 @@ func checkExprColumns(schema *Schema, expr Expr) error {
 			return err
 		}
 		return checkExprColumns(schema, node.right)
+
 	case *ExprTuple:
 		for _, kid := range node.kids {
 			if err := checkExprColumns(schema, kid); err != nil {
@@ -427,6 +419,7 @@ func checkExprColumns(schema *Schema, expr Expr) error {
 			}
 		}
 		return nil
+
 	default: // constants contain no columns
 		return nil
 	}

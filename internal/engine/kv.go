@@ -1,6 +1,5 @@
 package engine
 
-
 import (
 	"bytes"
 	"errors"
@@ -49,15 +48,18 @@ func (options KVOptions) growthFactor() float32 {
 
 // KV is a sorted key-value store, an LSM-Tree:
 //
-//	log   every change is appended here first, so nothing is lost in a crash
+//	log   every committed transaction is appended here first, so nothing is
+//	      lost in a crash
 //	mem   the newest changes, in memory (the "MemTable"), including deletions
 //	main  SSTable levels, from the newest and smallest to the oldest and biggest
 //
-// A key can exist in several levels, and then the newest one wins. Reads
-// look at all levels through a merged iterator. Compact turns the log into
-// a new level and merges levels that are too close in size, so that the
-// number of levels stays small. The metadata store records the list of
-// level files, so that switching to a new list is atomic.
+// All reads and changes go through transactions (see KVTX). KV also offers
+// single operations, each of which is a transaction by itself.
+//
+// A key can exist in several levels, and then the newest one wins. Compact
+// turns the log into a new level and merges levels that are too close in
+// size, so that the number of levels stays small. The metadata store records
+// the list of level files, so that switching to a new list is atomic.
 type KV struct {
 	Options KVOptions
 	meta    KVMetaStore
@@ -154,21 +156,14 @@ func (kv *KV) removeUnusedSSTables() {
 	}
 }
 
-// replayLog rebuilds mem from the log. Only the newest entry of each key
+// replayLog rebuilds mem from the committed transactions in the log, and
+// cuts off an unfinished one at the end. Only the newest entry of each key
 // matters, and a deletion is kept as a marker because the key may still
 // exist in an SSTable.
 func (kv *KV) replayLog() error {
-	var entries []Entry
-	for {
-		var entry Entry
-		endOfLog, err := kv.log.Read(&entry)
-		if err != nil {
-			return err
-		}
-		if endOfLog {
-			break
-		}
-		entries = append(entries, entry)
+	entries, err := kv.log.Recover()
+	if err != nil {
+		return err
 	}
 
 	kv.mem = newestEntries(entries)
@@ -187,85 +182,10 @@ func newestEntries(entries []Entry) SortedArray {
 	for i, entry := range entries {
 		isNewestForItsKey := i == len(entries)-1 || !bytes.Equal(entries[i+1].key, entry.key)
 		if isNewestForItsKey {
-			arr.Push(entry.key, entry.val, entry.deleted)
+			arr.Push(entry.key, entry.val, entry.op == EntryDel)
 		}
 	}
 	return arr
-}
-
-// Seek returns an iterator at the first key that is greater than or equal
-// to key, over all levels and without deleted keys. The iterator must not
-// be used after the KV has been changed.
-func (kv *KV) Seek(key []byte) (SortedKVIter, error) {
-	levels := MergedSortedKV{&kv.mem} // the newest data comes first and wins
-	for _, file := range kv.main {
-		levels = append(levels, file)
-	}
-
-	iter, err := levels.Seek(key)
-	if err != nil {
-		return nil, err
-	}
-	return filterDeleted(iter)
-}
-
-// Get returns the value stored under key, and whether the key exists.
-func (kv *KV) Get(key []byte) (val []byte, found bool, err error) {
-	iter, err := kv.Seek(key)
-	if err != nil {
-		return nil, false, err
-	}
-
-	if iter.Valid() && bytes.Equal(iter.Key(), key) {
-		return iter.Val(), true, nil
-	}
-	return nil, false, nil
-}
-
-// Set stores val under key, whether or not the key already exists.
-func (kv *KV) Set(key []byte, val []byte) (updated bool, err error) {
-	return kv.SetEx(key, val, ModeUpsert)
-}
-
-// SetEx stores val under key if mode allows it. It returns true only if
-// the stored data actually changed. Whether the key exists, and what it
-// holds, is decided from all levels.
-func (kv *KV) SetEx(key []byte, val []byte, mode UpdateMode) (updated bool, err error) {
-	current, keyExists, err := kv.Get(key)
-	if err != nil {
-		return false, err
-	}
-
-	if !mode.allowsWrite(keyExists) {
-		return false, nil
-	}
-	if keyExists && bytes.Equal(current, val) {
-		return false, nil // already holds this exact value
-	}
-
-	// Log first: memory must never hold a change the log does not have.
-	if err := kv.log.Write(&Entry{key: key, val: val}); err != nil {
-		return false, err
-	}
-	kv.mem.Set(key, val)
-	return true, nil
-}
-
-// Del removes key. It returns true if the key existed.
-func (kv *KV) Del(key []byte) (deleted bool, err error) {
-	_, keyExists, err := kv.Get(key)
-	if err != nil {
-		return false, err
-	}
-	if !keyExists {
-		return false, nil
-	}
-
-	if err := kv.log.Write(&Entry{key: key, deleted: true}); err != nil {
-		return false, err
-	}
-	kv.mem.Del(key)
-	return true, nil
 }
 
 // ---- compaction ----
@@ -280,7 +200,8 @@ func (kv *KV) Del(key []byte) (deleted bool, err error) {
 // Nothing calls it automatically yet: a single merge can take long, and
 // doing it in the background needs concurrency.
 //
-// Iterators obtained before Compact must not be used afterwards.
+// Iterators and transactions obtained before Compact must not be used
+// afterwards.
 func (kv *KV) Compact() error {
 	size := kv.mem.EstimatedSize()
 	if size > 0 && size >= kv.Options.LogShreshold {

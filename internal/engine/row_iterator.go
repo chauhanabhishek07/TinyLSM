@@ -11,7 +11,7 @@ import (
 // primary key the entry holds the whole row, and for a secondary index it
 // holds the primary key, which is used to read the row from the table.
 type RowIterator struct {
-	db      *DB
+	tx      *DBTX
 	schema  *Schema
 	indexNo int
 	iter    *RangedKVIter
@@ -19,9 +19,9 @@ type RowIterator struct {
 	row     Row  // the decoded current row
 }
 
-func newRowIterator(db *DB, schema *Schema, indexNo int, kvIter *RangedKVIter) (*RowIterator, error) {
+func newRowIterator(tx *DBTX, schema *Schema, indexNo int, kvIter *RangedKVIter) (*RowIterator, error) {
 	iter := &RowIterator{
-		db:      db,
+		tx:      tx,
 		schema:  schema,
 		indexNo: indexNo,
 		iter:    kvIter,
@@ -79,7 +79,7 @@ func (iter *RowIterator) loadCurrentRow() error {
 // values that this entry says it has. A crash in the middle of a change
 // can leave such entries behind.
 func (iter *RowIterator) loadRowOfIndexEntry() (bool, error) {
-	found, err := iter.db.Select(iter.schema, iter.row)
+		found, err := iter.tx.selectRow(iter.schema, iter.row)
 	if err != nil || !found {
 		return false, err
 	}

@@ -35,7 +35,7 @@ func testMerge(t *testing.T, alist ...[]string) {
 				continue
 			}
 			dup[key] = true
-			expected = append(expected, Entry{k[i], v[i], false})
+			expected = append(expected, Entry{k[i], v[i], EntryAdd})
 		}
 	}
 

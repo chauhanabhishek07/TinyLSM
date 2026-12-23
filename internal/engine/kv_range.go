@@ -10,12 +10,12 @@ type RangedKVIter struct {
 }
 
 // Range returns an iterator over the keys between start and stop, both
-// inclusive:
+// inclusive, as the transaction sees the data:
 //
 //	desc == false: start <= key <= stop, in ascending order
 //	desc == true:  start >= key >= stop, in descending order
-func (kv *KV) Range(start, stop []byte, desc bool) (*RangedKVIter, error) {
-	iter, err := kv.Seek(start)
+func (tx *KVTX) Range(start, stop []byte, desc bool) (*RangedKVIter, error) {
+	iter, err := tx.Seek(start)
 	if err != nil {
 		return nil, err
 	}
@@ -33,6 +33,14 @@ func (kv *KV) Range(start, stop []byte, desc bool) (*RangedKVIter, error) {
 	}
 
 	return &RangedKVIter{iter: iter, stop: stop, desc: desc}, nil
+}
+
+// Range is Range of a transaction that holds nothing, so it sees the
+// committed data.
+func (kv *KV) Range(start, stop []byte, desc bool) (*RangedKVIter, error) {
+	tx := kv.NewTX()
+	defer tx.Abort()
+	return tx.Range(start, stop, desc)
 }
 
 // Valid reports whether the iterator points at an entry that is still

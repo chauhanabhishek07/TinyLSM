@@ -67,9 +67,10 @@ func validateRangeReq(schema *Schema, req *RangeReq) error {
 	return nil
 }
 
-// Range returns an iterator over the rows inside the range, in the order of
-// the chosen index and in the direction given by req.StartCmp.
-func (db *DB) Range(schema *Schema, req *RangeReq) (*RowIterator, error) {
+// Range returns an iterator over the rows inside the range, as the
+// transaction sees them, in the order of the chosen index and in the
+// direction given by req.StartCmp.
+func (tx *DBTX) Range(schema *Schema, req *RangeReq) (*RowIterator, error) {
 	if err := validateRangeReq(schema, req); err != nil {
 		return nil, err
 	}
@@ -78,17 +79,17 @@ func (db *DB) Range(schema *Schema, req *RangeReq) (*RowIterator, error) {
 	stopKey := EncodeKeyPrefix(schema, req.IndexNo, req.Stop, padsWithPlusInfinity(req.StopCmp))
 	descending := isDescending(req.StartCmp)
 
-	kvIter, err := db.KV.Range(startKey, stopKey, descending)
+	kvIter, err := tx.kv.Range(startKey, stopKey, descending)
 	if err != nil {
 		return nil, err
 	}
-	return newRowIterator(db, schema, req.IndexNo, kvIter)
+	return newRowIterator(tx, schema, req.IndexNo, kvIter)
 }
 
 // Seek returns an iterator over the rows from the first one whose primary
 // key is >= the primary key in row, up to the end of the table. Only the
 // primary key cells of row are used.
-func (db *DB) Seek(schema *Schema, row Row) (*RowIterator, error) {
+func (tx *DBTX) Seek(schema *Schema, row Row) (*RowIterator, error) {
 	if len(row) != len(schema.Cols) {
 		return nil, fmt.Errorf("row has %d cells but table %q has %d columns",
 			len(row), schema.Table, len(schema.Cols))
@@ -99,7 +100,7 @@ func (db *DB) Seek(schema *Schema, row Row) (*RowIterator, error) {
 		startCells[i] = row[colIndex]
 	}
 
-	return db.Range(schema, &RangeReq{
+	return tx.Range(schema, &RangeReq{
 		StartCmp: OP_GE,
 		StopCmp:  OP_LE, // no Stop cells: +infinity, the end of the index
 		Start:    startCells,
