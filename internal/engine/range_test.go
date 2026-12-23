@@ -2,7 +2,6 @@ package engine
 
 import (
 	"fmt"
-	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,17 +12,12 @@ func openFreshDB(t *testing.T) *DB {
 	t.Helper()
 
 	db := &DB{}
-	db.KV.log.FileName = ".test_db"
-	os.Remove(db.KV.log.FileName)
+	db.KV.Options.Dirpath = t.TempDir()
 	require.Nil(t, db.Open())
 
-	t.Cleanup(func() {
-		db.Close()
-		os.Remove(db.KV.log.FileName)
-	})
+	t.Cleanup(func() { db.Close() })
 	return db
 }
-
 func intCell(n int64) Cell  { return Cell{Type: TypeI64, I64: n} }
 func strCell(s string) Cell { return Cell{Type: TypeStr, Str: []byte(s)} }
 

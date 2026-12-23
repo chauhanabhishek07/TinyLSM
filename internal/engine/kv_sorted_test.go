@@ -3,7 +3,6 @@ package engine
 import (
 	"bytes"
 	"math/rand"
-	"os"
 	"slices"
 	"testing"
 
@@ -11,22 +10,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// openFreshKV opens an empty KV on a temporary log file.
+// openFreshKV opens an empty KV in a temporary directory.
 func openFreshKV(t *testing.T) *KV {
 	t.Helper()
 
-	kv := &KV{}
-	kv.log.FileName = ".test_db"
-	os.Remove(kv.log.FileName)
+	kv := &KV{Options: KVOptions{Dirpath: t.TempDir()}}
 	require.Nil(t, kv.Open())
 
-	t.Cleanup(func() {
-		kv.Close()
-		os.Remove(kv.log.FileName)
-	})
+	// This runs before the temporary directory is removed (it was registered
+	// later): on Windows the files must be closed first.
+	t.Cleanup(func() { kv.Close() })
 	return kv
 }
-
 // collectKeys walks the whole KV and returns its keys in iteration order.
 func collectKeys(t *testing.T, kv *KV) []string {
 	t.Helper()

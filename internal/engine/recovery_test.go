@@ -9,12 +9,9 @@ import (
 
 // A write made after recovering from a torn tail must survive another restart.
 func TestKVWriteAfterRecovery(t *testing.T) {
-	kv := KV{}
-	kv.log.FileName = ".test_db"
-	defer os.Remove(kv.log.FileName)
-	os.Remove(kv.log.FileName)
+	kv := KV{Options: KVOptions{Dirpath: t.TempDir()}}
 
-	// two entries, then tear the last byte off the file
+	// two entries, then tear the last byte off the log
 	assert.Nil(t, kv.Open())
 	kv.Set([]byte("k1"), []byte("v1"))
 	kv.Set([]byte("k2"), []byte("v2"))

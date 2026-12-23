@@ -3,13 +3,25 @@ package engine
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 )
 
-// compactionSuffix is added to the main file's name for the temporary file
-// that Compact writes.
-const compactionSuffix = ".tmp"
+// The files of a database, inside KVOptions.Dirpath.
+const (
+	logFileName   = "kv_log"
+	metaFileName0 = "meta0"
+	metaFileName1 = "meta1"
+	sstablePrefix = "sstable_" // followed by the version number
+)
+
+// KVOptions are the settings of a KV.
+type KVOptions struct {
+	Dirpath string // the directory that holds all the files of the database
+}
 
 // KV is a sorted key-value store with two levels and a log:
 //
@@ -18,40 +30,90 @@ const compactionSuffix = ".tmp"
 //	main  an SSTable file with the older data
 //
 // A key can exist in both levels, and then mem wins. Reads look at both
-// levels through a merged iterator. Compact moves everything into main and
-// empties the log, so that neither memory nor the log grows without limit.
-//
-// If main.FileName is empty there is no file: main is an empty level, and
-// the KV is purely in memory (apart from its log).
+// levels through a merged iterator. Compact moves everything into a new
+// main file, and the metadata store records which file is the current one.
 type KV struct {
-	log  Log
-	mem  SortedArray
-	main SortedFile
+	Options KVOptions
+	meta    KVMetaStore
+	log     Log
+	mem     SortedArray
+	main    SortedFile
+	version uint64 // the version of the last SSTable that was created
+
+	opened multiCloser // what Open has opened, so Close (and a failed Open) can close it
 }
 
-// Open opens the log and the main file, and rebuilds mem from the log.
-func (kv *KV) Open() error {
-	if err := kv.log.Open(); err != nil {
-		return err
-	}
-	if err := kv.main.Open(); err != nil {
-		_ = kv.log.Close()
-		return err
-	}
-	if err := kv.replayLog(); err != nil {
-		_ = kv.log.Close()
-		_ = kv.main.Close()
-		return err
-	}
+// Open opens the database in Options.Dirpath, creating the directory and
+// the files if necessary. If it fails, nothing stays open.
+func (kv *KV) Open() (err error) {
+	defer func() {
+		if err != nil {
+			_ = kv.Close() // undo whatever was opened
+		}
+	}()
 
-	if kv.main.FileName != "" {
-		_ = os.Remove(kv.main.FileName + compactionSuffix) // left over from a crash during Compact
+	dir := kv.Options.Dirpath
+	if err = os.MkdirAll(dir, 0o755); err != nil {
+		return err
 	}
+	kv.meta.slots[0].FileName = filepath.Join(dir, metaFileName0)
+	kv.meta.slots[1].FileName = filepath.Join(dir, metaFileName1)
+	kv.log.FileName = filepath.Join(dir, logFileName)
+
+	// The metadata says which SSTable is the main one.
+	if err = kv.meta.Open(); err != nil {
+		return err
+	}
+	kv.opened = append(kv.opened, &kv.meta)
+
+	state := kv.meta.Get()
+	kv.version = state.Version
+	kv.main = SortedFile{} // no file yet: an empty level
+	if state.SSTable != "" {
+		path := filepath.Join(dir, state.SSTable)
+		if _, statErr := os.Stat(path); statErr != nil {
+			return fmt.Errorf("the metadata refers to SSTable %q, which cannot be found: %w", state.SSTable, statErr)
+		}
+		kv.main.FileName = path
+	}
+	if err = kv.main.Open(); err != nil {
+		return err
+	}
+	kv.opened = append(kv.opened, &kv.main)
+
+	if err = kv.log.Open(); err != nil {
+		return err
+	}
+	kv.opened = append(kv.opened, &kv.log)
+
+	if err = kv.replayLog(); err != nil {
+		return err
+	}
+	kv.removeUnusedSSTables()
 	return nil
 }
 
+// Close closes everything that Open opened. Closing twice does no harm.
 func (kv *KV) Close() error {
-	return errors.Join(kv.log.Close(), kv.main.Close())
+	return kv.opened.Close()
+}
+
+// removeUnusedSSTables deletes the SSTable files that the metadata does not
+// refer to: leftovers of a Compact that crashed or failed. This is safe
+// here, because at Open the metadata is the known state of the disk.
+func (kv *KV) removeUnusedSSTables() {
+	entries, err := os.ReadDir(kv.Options.Dirpath)
+	if err != nil {
+		return
+	}
+
+	current := kv.meta.Get().SSTable
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, sstablePrefix) && name != current {
+			_ = os.Remove(filepath.Join(kv.Options.Dirpath, name))
+		}
+	}
 }
 
 // replayLog rebuilds mem from the log. Only the newest entry of each key
@@ -164,47 +226,49 @@ func (kv *KV) Del(key []byte) (deleted bool, err error) {
 	return true, nil
 }
 
-// Compact merges mem into the main file and empties mem and the log.
+// Compact merges mem into a new main file, switches to it, and empties mem
+// and the log.
 //
-//  1. Merge mem and main into a new file next to main. Nothing existing is
-//     touched, so a crash here loses nothing.
-//  2. Replace main with the new file by an atomic rename. After a crash
-//     main is entirely the old file or entirely the new one.
-//  3. Clear mem and the log. A crash before this point is harmless: the
-//     log is replayed on top of a main that already holds those changes,
-//     which gives the same result.
+//  1. Merge mem and main into a new file with a name that was never used.
+//     Nothing existing is touched, so a crash here loses nothing.
+//  2. Record the new file name in the metadata store. This is the atomic
+//     switch: after a crash the database uses the old file or the new one.
+//  3. Close and delete the old file, and clear mem and the log. A crash
+//     before the log is cleared is harmless: the log is replayed on top of
+//     a main file that already holds those changes, which gives the same
+//     result.
+//
+// If step 2 fails, the state of the disk is unknown: it may already point
+// to the new file. So the KV keeps using the old file in memory, and the
+// new file is NOT deleted (the next Open cleans up whatever is unused).
 //
 // Iterators obtained before Compact must not be used afterwards.
 func (kv *KV) Compact() error {
-	if kv.main.FileName == "" {
-		return errors.New("cannot compact: the main file has no name (KV.main.FileName)")
-	}
-	tempPath := kv.main.FileName + compactionSuffix
-	defer os.Remove(tempPath) // does nothing once the file has been renamed
+	// The version also grows when this attempt fails, so that a file name is
+	// never used twice, even if a failed attempt left its file behind.
+	kv.version++
+	fileName := fmt.Sprintf("%s%d", sstablePrefix, kv.version)
+	newMain := SortedFile{FileName: filepath.Join(kv.Options.Dirpath, fileName)}
 
 	// 1. Merge into a new file.
-	temp := SortedFile{FileName: tempPath}
-	if err := temp.CreateFromSorted(MergedSortedKV{&kv.mem, &kv.main}); err != nil {
-		return err
-	}
-	// Windows cannot rename a file that is open, or replace one that is.
-	if err := temp.Close(); err != nil {
-		return err
-	}
-	if err := kv.main.Close(); err != nil {
+	if err := newMain.CreateFromSorted(MergedSortedKV{&kv.mem, &kv.main}); err != nil {
 		return err
 	}
 
 	// 2. Switch to the new file.
-	if err := renameSync(tempPath, kv.main.FileName); err != nil {
-		_ = kv.main.Open() // keep using the old file
-		return err
-	}
-	if err := kv.main.Open(); err != nil {
+	if err := kv.meta.Set(KVMetaData{Version: kv.version, SSTable: fileName}); err != nil {
+		_ = newMain.Close()
 		return err
 	}
 
-	// 3. Everything in mem and in the log is now in the main file.
+	// 3. Use the new file, and clean up.
+	oldFileName := kv.main.FileName
+	closeErr := kv.main.Close()
+	kv.main = newMain // the closer list points at the kv.main field, so it stays valid
+	if oldFileName != "" {
+		_ = os.Remove(oldFileName) // if this fails, the next Open removes it
+	}
+
 	kv.mem.Clear()
-	return kv.log.Truncate()
+	return errors.Join(closeErr, kv.log.Truncate())
 }
