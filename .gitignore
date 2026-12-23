@@ -22,3 +22,9 @@ coverage.html
 Thumbs.db
 
 .test_db
+
+.github/modernize/
+course/
+test_db/
+.test_*
+*.exe
