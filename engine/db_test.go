@@ -832,3 +832,22 @@ func TestDecodeStrKeyRejectsBadInput(t *testing.T) {
 		assert.NotNil(t, err, "input: %v", data)
 	}
 }
+
+func TestExecRunsSQLText(t *testing.T) {
+	db := openFreshDB(t)
+
+	_, err := db.Exec("create table t (a int64, b string, primary key (a));")
+	require.Nil(t, err)
+	result, err := db.Exec("insert into t values (1, 'x');")
+	require.Nil(t, err)
+	assert.Equal(t, 1, result.Updated)
+
+	result, err = db.Exec("select b from t where a = 1;")
+	require.Nil(t, err)
+	assert.Equal(t, []Row{makeRow("x")}, result.Values)
+
+	_, err = db.Exec("select b from t where a = 1; extra")
+	assert.NotNil(t, err)
+	_, err = db.Exec("not sql")
+	assert.NotNil(t, err)
+}

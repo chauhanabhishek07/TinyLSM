@@ -495,3 +495,17 @@ func (db *DB) GetSchema(table string) (Schema, error) {
 	defer tx.Abort()
 	return tx.GetSchema(table)
 }
+
+// Exec parses one SQL statement and runs it as a transaction of its own.
+// It is the simplest way to use the database from outside the package.
+func (db *DB) Exec(sql string) (SQLResult, error) {
+	parser := NewParser(sql)
+	stmt, err := parser.parseStmt()
+	if err != nil {
+		return SQLResult{}, err
+	}
+	if !parser.isEnd() {
+		return SQLResult{}, errors.New("unexpected text after the end of the statement")
+	}
+	return db.ExecStmt(stmt)
+}
